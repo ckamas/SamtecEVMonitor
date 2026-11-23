@@ -295,3 +295,123 @@ class RotationTests(unittest.TestCase):
         with patch.dict("os.environ", {"CHARGEPOINT_ADMIN_COOKIE": "env=1",
                                        "CHARGEPOINT_ADMIN_COOKIE_FILE": str(f)}, clear=True):
             self.assertEqual(a.load_seed_auth_from_env()["cookie"], "env=1")
+
+
+class WaitlistTests(unittest.TestCase):
+    """Waitlist parsing/fetching: initials only, and failures never look like 'empty'."""
+
+    AUTH = {"cookie": "a=1", "user_agent": "UA"}
+    PAGE = '<div id="sessionsContainer"> No active sessions. <script></script>'
+
+    @staticmethod
+    def _reply(users):
+        return {"status": 1, "response": {"message": {"queueUsers": users, "chargingUsers": []}}}
+
+    @staticmethod
+    def _post_resp(status, body=None, cookies=None):
+        class C:
+            def __init__(self, n, v):
+                self.name, self.value = n, v
+
+        class R:
+            pass
+
+        r = R()
+        r.status_code = status
+        r.cookies = [C(n, v) for n, v in (cookies or {}).items()]
+        if body is None:
+            def bad():
+                raise ValueError("not json")
+            r.json = bad
+        else:
+            r.json = lambda: body
+        return r
+
+    def test_parse_orders_by_position_and_keeps_alias(self):
+        out = a.parse_waitlist(self._reply([
+            {"subscriberId": 9, "subscriberEvatarName": "second", "position": 1, "portQueueState": "WAITING"},
+            {"subscriberId": 7, "subscriberEvatarName": "first", "position": 0, "portQueueState": "WAITING"},
+        ]))
+        self.assertEqual(out["count"], 2)
+        self.assertEqual([d["name"] for d in out["drivers"]], ["first", "second"])
+        self.assertEqual(set(out["drivers"][0]), {"name", "state", "_id"})
+
+    def test_parse_reports_charging_aliases_by_port(self):
+        reply = self._reply([])
+        reply["response"]["message"]["chargingUsers"] = [
+            {"subscriberEvatarName": "louislec", "outletNumber": "2", "subscriberId": 5},
+            {"subscriberEvatarName": "", "outletNumber": "1"},
+            {"subscriberEvatarName": "nopart"},
+        ]
+        self.assertEqual(a.parse_waitlist(reply)["_charging"], [{"name": "louislec", "port": "2"}])
+
+    def test_empty_queue_is_count_zero(self):
+        self.assertEqual(a.parse_waitlist(self._reply([])), {"count": 0, "drivers": [], "_charging": []})
+
+    def test_unrecognised_shape_raises_not_empty(self):
+        for bad in (None, {}, {"status": 0}, {"status": 1, "response": {}},
+                    {"status": 1, "response": {"message": {"queueUsers": "x"}}}):
+            with self.assertRaises(a.AdminParseError):
+                a.parse_waitlist(bad)
+
+    def test_fetch_posts_device_id_and_merges_cookies(self):
+        auth = dict(self.AUTH)
+        with patch("requests.post", return_value=self._post_resp(200, self._reply([]), {"s": "r"})) as p:
+            out = a.fetch_waitlist(5, auth)
+        self.assertEqual(out["count"], 0)
+        self.assertTrue(p.call_args[0][0].endswith("/community/getStationQueueDetail"))
+        self.assertEqual(p.call_args[1]["data"]["deviceId"], "5")
+        self.assertIn("s=r", auth["cookie"])
+
+    def test_fetch_errors(self):
+        with patch("requests.post", return_value=self._post_resp(302)):
+            with self.assertRaises(a.AdminSessionExpired):
+                a.fetch_waitlist(5, dict(self.AUTH))
+        with patch("requests.post", return_value=self._post_resp(500)):
+            with self.assertRaises(a.AdminPortalError):
+                a.fetch_waitlist(5, dict(self.AUTH))
+        with patch("requests.post", return_value=self._post_resp(200, None)):
+            with self.assertRaises(a.AdminParseError):
+                a.fetch_waitlist(5, dict(self.AUTH))
+
+    def _page(self):
+        class R:
+            status_code = 200
+            text = WaitlistTests.PAGE
+            cookies = []
+        return R()
+
+    def test_collected_only_when_requested_and_failure_keeps_sessions(self):
+        with patch("requests.get", return_value=self._page()), \
+             patch("requests.post") as post:
+            out = a.fetch_sessions_for_stations([1], dict(self.AUTH), Path(tempfile.mkdtemp()) / "s")
+        post.assert_not_called()
+        self.assertEqual(out, {"1": {}})
+
+        wl = {}
+        replies = {"1": self._post_resp(200, self._reply([{"subscriberEvatarName": "aliasone", "position": 0}])),
+                   "2": self._post_resp(500)}
+
+        def fake_post(url, data, **kw):
+            return replies[data["deviceId"]]
+
+        with patch("requests.get", return_value=self._page()), \
+             patch("requests.post", side_effect=fake_post):
+            out = a.fetch_sessions_for_stations(
+                [1, 2], dict(self.AUTH), Path(tempfile.mkdtemp()) / "s", waitlists=wl)
+        self.assertEqual(out, {"1": {}, "2": {}})  # sessions unaffected by waitlist failure
+        self.assertEqual(sorted(wl), ["1"])  # 2's waitlist left out, not reported as empty
+        self.assertEqual(wl["1"]["drivers"][0]["name"], "aliasone")
+
+    def test_alias_learned_from_charging_user_and_session_port(self):
+        reply = self._reply([])
+        reply["response"]["message"]["chargingUsers"] = [
+            {"subscriberEvatarName": "louislec", "outletNumber": "2"},
+            {"subscriberEvatarName": "otherone", "outletNumber": "1"},
+        ]
+        sessions = {"2": {"driver_initials": "LL"}, "1": {"driver_initials": ""}}
+        wl = {}
+        with patch("requests.post", return_value=self._post_resp(200, reply)):
+            a._collect_waitlist(5, dict(self.AUTH), wl, sessions)
+        self.assertEqual(wl["5"]["_learned"], {"louislec": "LL"})  # blank initials not learned
+        self.assertNotIn("_charging", wl["5"])

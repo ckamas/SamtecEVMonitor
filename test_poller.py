@@ -198,3 +198,133 @@ class AdminSessionMergeTests(unittest.TestCase):
         self.assertEqual(
             nxt["99037"]["port_sessions"]["2"]["started_at"], "2026-11-20T22:32:43+00:00"
         )
+
+
+class WaitlistMergeTests(unittest.TestCase):
+    @staticmethod
+    def _d(name, ident=None):
+        d = {"name": name, "state": "WAITING"}
+        if ident is not None:
+            d["_id"] = ident
+        return d
+
+    def test_attached_to_good_stations_only(self):
+        st = {"1": {"ports": {"1": "Available"}}, "2": {"error": "boom"}}
+        wl = {"1": {"count": 1, "drivers": [self._d("louislec")]},
+              "2": {"count": 0, "drivers": []}, "3": {"count": 0, "drivers": []}}
+        poller.enrich_stations_with_waitlists(st, wl)
+        self.assertEqual(st["1"]["waitlist"],
+                         {"count": 1, "drivers": [{"label": "louislec", "state": "WAITING"}]})
+        self.assertNotIn("waitlist", st["2"])
+        self.assertNotIn("3", st)
+
+    def test_known_alias_shows_initials_unknown_shows_username(self):
+        st = {"1": {"ports": {}}}
+        wl = {"1": {"count": 2, "drivers": [self._d("LouisLec"), self._d("stranger")]}}
+        poller.enrich_stations_with_waitlists(st, wl, {"louislec": "LL"})  # case-insensitive
+        self.assertEqual([d["label"] for d in st["1"]["waitlist"]["drivers"]], ["LL", "stranger"])
+
+    def test_learning_updates_table_and_reports_change(self):
+        st = {"1": {"ports": {}}}
+        wl = {"1": {"count": 1, "drivers": [self._d("louislec")], "_learned": {"LouisLec": "LL"}}}
+        table = {}
+        self.assertTrue(poller.enrich_stations_with_waitlists(st, wl, table))
+        self.assertEqual(table, {"louislec": "LL"})
+        self.assertEqual(st["1"]["waitlist"]["drivers"][0]["label"], "LL")  # applied same poll
+        self.assertFalse(poller.enrich_stations_with_waitlists(st, wl, table))  # no change
+
+    def test_shared_waitlist_counted_once_and_private_keys_stripped(self):
+        st = {"1": {"ports": {}}, "2": {"ports": {}}}
+        wl = {"1": {"count": 1, "drivers": [self._d("a", "7")], "_learned": {"a": "AA"}},
+              "2": {"count": 2, "drivers": [self._d("a", "7"), self._d("b", "8")]}}
+        poller.enrich_stations_with_waitlists(st, wl, {})
+        self.assertEqual(st["1"]["waitlist"]["count"], 1)
+        self.assertEqual(st["2"]["waitlist"], {"count": 1, "drivers": [{"label": "b", "state": "WAITING"}]})
+        self.assertNotIn("_id", str(st))
+        self.assertNotIn("_learned", str(st))
+
+    def test_none_and_empty_are_noops(self):
+        st = {"1": {"ports": {}}}
+        self.assertFalse(poller.enrich_stations_with_waitlists(st, {}))
+        self.assertFalse(poller.enrich_stations_with_waitlists(st, None))
+        self.assertNotIn("waitlist", st["1"])
+
+
+class AliasTableTests(unittest.TestCase):
+    def test_round_trip_private_file_and_bad_files(self):
+        import tempfile
+        from pathlib import Path
+        d = Path(tempfile.mkdtemp())
+        path = d / "alias.json"
+        self.assertEqual(poller.load_alias_table(path), {})  # missing
+        poller.save_alias_table({"louislec": "LL"}, path)
+        self.assertEqual(poller.load_alias_table(path), {"louislec": "LL"})
+        self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+        self.assertEqual([p.name for p in d.iterdir()], ["alias.json"])  # no temp litter
+        path.write_text("not json")
+        self.assertEqual(poller.load_alias_table(path), {})
+        path.write_text("[1,2]")
+        self.assertEqual(poller.load_alias_table(path), {})
+
+
+class AdminReconcileTests(unittest.TestCase):
+    def _st(self, label, source="public"):
+        return {"1": {"source": source, "ports": {"1": label, "2": "Available"}}}
+
+    def test_unreachable_with_live_current_becomes_charging(self):
+        st = self._st("Unreachable")
+        n = poller.reconcile_ports_with_admin(st, {"1": {"1": {"current_a": 15.7}}})
+        self.assertEqual((n, st["1"]["ports"]["1"]), (1, "Charging"))
+
+    def test_unreachable_idle_session_becomes_complete(self):
+        for amps in (0.0, 3.0, None):
+            st = self._st("Unreachable")
+            poller.reconcile_ports_with_admin(st, {"1": {"1": {"current_a": amps}}})
+            self.assertEqual(st["1"]["ports"]["1"], "Complete", amps)
+
+    def test_available_only_overridden_when_drawing_current(self):
+        st = self._st("Available")
+        poller.reconcile_ports_with_admin(st, {"1": {"1": {"current_a": 0.0}}})
+        self.assertEqual(st["1"]["ports"]["1"], "Available")  # ambiguous: leave alone
+        poller.reconcile_ports_with_admin(st, {"1": {"1": {"current_a": 20.0}}})
+        self.assertEqual(st["1"]["ports"]["1"], "Charging")
+
+    def test_public_charging_and_complete_are_kept(self):
+        for label in ("Charging", "Complete"):
+            st = self._st(label)
+            n = poller.reconcile_ports_with_admin(st, {"1": {"1": {"current_a": 0.0}}})
+            self.assertEqual((n, st["1"]["ports"]["1"]), (0, label))
+
+    def test_never_clears_or_invents(self):
+        st = self._st("Charging")
+        poller.reconcile_ports_with_admin(st, {"1": {}})  # portal: no sessions
+        self.assertEqual(st["1"]["ports"]["1"], "Charging")
+        poller.reconcile_ports_with_admin(st, {"1": {"9": {"current_a": 30.0}}})  # unknown port
+        self.assertEqual(sorted(st["1"]["ports"]), ["1", "2"])
+        self.assertEqual(st["1"]["ports"]["2"], "Available")
+
+    def test_skips_home_error_and_missing_stations(self):
+        for st in (self._st("Unreachable", source="home_charger"),
+                   {"1": {"error": "x", "ports": {"1": "Unreachable"}}}):
+            self.assertEqual(poller.reconcile_ports_with_admin(st, {"1": {"1": {"current_a": 20.0}}}), 0)
+        self.assertEqual(poller.reconcile_ports_with_admin(self._st("Unreachable"), {"7": {"1": {}}}), 0)
+        self.assertEqual(poller.reconcile_ports_with_admin(self._st("Unreachable"), None), 0)
+
+
+class AdminPortalStateTests(unittest.TestCase):
+    PUB = {"1": {"source": "public", "ports": {}}, "h": {"source": "home_charger", "ports": {}}}
+
+    def _state(self, env, admin, stations=None):
+        from unittest.mock import patch
+        with patch.dict("os.environ", env, clear=True):
+            return poller.admin_portal_state(admin, stations if stations is not None else self.PUB)
+
+    def test_off_when_not_configured_or_no_public_stations(self):
+        self.assertEqual(self._state({}, {}), "off")
+        self.assertEqual(self._state({"CHARGEPOINT_ADMIN_COOKIE": "a=1"}, {}, {"h": {"source": "home_charger"}}), "off")
+
+    def test_ok_when_a_public_station_was_read_else_fallback(self):
+        env = {"CHARGEPOINT_ADMIN_COOKIE": "a=1"}
+        self.assertEqual(self._state(env, {"1": {}}), "ok")  # empty sessions still means read OK
+        self.assertEqual(self._state(env, {}), "fallback")
+        self.assertEqual(self._state(env, {"h": {}}), "fallback")

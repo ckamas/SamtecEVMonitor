@@ -164,6 +164,50 @@ def parse_station_sessions(page: str) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def parse_waitlist(payload: Any) -> Dict[str, Any]:
+    """
+    Reduce a ``/community/getStationQueueDetail`` JSON reply to
+    ``{"count": N, "drivers": [{"name": "alias", "state": "WAITING"}, ...]}`` in queue
+    order. ``name`` is the portal's username/alias for the driver (its only waitlist
+    identity; real names are not in this reply).
+
+    Private keys (leading underscore) are for in-process use and must be stripped before
+    anything is written out: per-driver ``_id`` (subscriber id, to de-duplicate stations
+    sharing one waitlist) and ``_charging`` ([{"name", "port"}] of drivers currently
+    charging, to learn alias -> initials). Raises AdminParseError on an unrecognised
+    shape so a changed API is never mistaken for an empty waitlist.
+    """
+    message = None
+    if isinstance(payload, dict) and payload.get("status") == 1:
+        response = payload.get("response")
+        message = response.get("message") if isinstance(response, dict) else None
+    if not isinstance(message, dict) or not isinstance(message.get("queueUsers"), list):
+        raise AdminParseError("unrecognised waitlist reply")
+    users = [u for u in message["queueUsers"] if isinstance(u, dict)]
+
+    def _pos(u: Dict[str, Any]) -> float:
+        pos = u.get("position")
+        return float(pos) if isinstance(pos, (int, float)) else float("inf")
+
+    drivers = []
+    for u in sorted(users, key=_pos):  # stable: ties keep portal order
+        d = {
+            "name": str(u.get("subscriberEvatarName") or "").strip(),
+            "state": str(u.get("portQueueState") or ""),
+        }
+        if u.get("subscriberId") not in (None, ""):
+            d["_id"] = str(u["subscriberId"])
+        drivers.append(d)
+
+    charging = []
+    for u in message.get("chargingUsers") or []:
+        if isinstance(u, dict) and u.get("subscriberEvatarName") and u.get("outletNumber") not in (None, ""):
+            charging.append(
+                {"name": str(u["subscriberEvatarName"]).strip(), "port": str(u["outletNumber"])}
+            )
+    return {"count": len(drivers), "drivers": drivers, "_charging": charging}
+
+
 # --------------------------------------------------------------------------- fetching
 
 
@@ -299,10 +343,73 @@ def fetch_station_page(station_id: int, auth: Dict[str, str], timeout: int = 60)
     return resp.text
 
 
+def fetch_waitlist(station_id: int, auth: Dict[str, str], timeout: int = 60) -> Dict[str, Any]:
+    """
+    Waitlist for one station (read-only POST, same call the portal's Waitlist tab makes).
+    Merges any rotated cookies into ``auth`` like fetch_station_page does.
+    """
+    import requests  # local import: parsing/tests need no network library
+
+    sid = int(station_id)
+    headers = {
+        "Cookie": auth["cookie"],
+        "User-Agent": auth["user_agent"],
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": f"{BASE_URL}/index.php/station_info_view/{sid}",
+    }
+    resp = requests.post(
+        f"{BASE_URL}/community/getStationQueueDetail",
+        data={"deviceDetailId": "x", "deviceId": str(sid)},
+        headers=headers,
+        timeout=timeout,
+        allow_redirects=False,
+    )
+    if resp.status_code in (301, 302, 303, 307, 308, 401, 403):
+        raise AdminSessionExpired(f"station {sid} waitlist: HTTP {resp.status_code}")
+    if resp.status_code != 200:
+        raise AdminPortalError(f"station {sid} waitlist: HTTP {resp.status_code}")
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise AdminParseError(f"station {sid} waitlist: reply is not JSON") from exc
+    rotated = getattr(resp, "cookies", None)
+    if rotated:
+        jar = _cookie_dict(auth["cookie"])
+        jar.update({c.name: c.value for c in rotated})
+        auth["cookie"] = _cookie_header(jar)
+    return parse_waitlist(body)
+
+
+def _collect_waitlist(
+    station_id: int,
+    auth: Dict[str, str],
+    waitlists: Optional[Dict[str, Dict[str, Any]]],
+    sessions: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> None:
+    if waitlists is None:
+        return
+    try:
+        wl = fetch_waitlist(station_id, auth)
+    except AdminPortalError as exc:  # includes expiry: the sessions already read are valid
+        logger.warning("Admin station %s waitlist unreadable: %s", station_id, exc)
+        return
+    # Learn alias -> initials: the same car appears in the queue reply (alias, port) and
+    # the Sessions section (full name -> initials, port).
+    learned: Dict[str, str] = {}
+    for c in wl.pop("_charging", []):
+        ini = ((sessions or {}).get(c["port"]) or {}).get("driver_initials")
+        if ini:
+            learned[c["name"]] = ini
+    wl["_learned"] = learned
+    waitlists[str(station_id)] = wl
+
+
 def fetch_sessions_for_stations(
     station_ids: Iterable[int],
     seed_auth: Dict[str, str],
     state_path: Optional[Path] = None,
+    waitlists: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """
     {station_id_str: {port: session}} for every station that could be read.
@@ -311,6 +418,10 @@ def fetch_sessions_for_stations(
     then the seed cookies. Raises AdminSessionExpired if none is accepted.
     A station that fails for another reason is logged and left out of the result
     (so callers keep the data they already have for it).
+
+    If ``waitlists`` is a dict, each station's waitlist (see parse_waitlist) is also
+    fetched with the same credentials and stored in it as ``waitlists[station_id_str]``.
+    A waitlist that cannot be read is logged and left out; it never affects the sessions.
     """
     state_path = state_path or default_state_path()
     ids = [int(i) for i in station_ids]
@@ -340,13 +451,17 @@ def fetch_sessions_for_stations(
             first = None
         if first is not None:
             result[str(ids[0])] = first
+            _collect_waitlist(ids[0], auth, waitlists, first)
         for sid in ids[1:]:
             try:
-                result[str(sid)] = parse_station_sessions(fetch_station_page(sid, auth))
+                sessions = parse_station_sessions(fetch_station_page(sid, auth))
+                result[str(sid)] = sessions
             except AdminSessionExpired:
                 raise
             except AdminPortalError as exc:
                 logger.warning("Admin station %s unreadable: %s", sid, exc)
+                continue
+            _collect_waitlist(sid, auth, waitlists, sessions)
         _save_state(state_path, auth["cookie"])
         return result
 

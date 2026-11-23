@@ -97,3 +97,37 @@ test("pre-fix typeof-object check would have surfaced ghost stalls", () => {
     const fixedKeys = Object.keys(recordMap(ports)).sort((a, b) => Number(a) - Number(b));
     assert.deepEqual(fixedKeys, ["1", "2"]);
 });
+
+/** Mirrors index.html waitlistSuffix (empty string when no station reported a waitlist). */
+function waitlistSuffix(data) {
+    let known = false;
+    let count = 0;
+    const who = [];
+    for (const [id, entry] of Object.entries(data || {})) {
+        if (META_KEYS.has(id) || !entry || typeof entry !== "object" || entry.error) continue;
+        const wl = entry.waitlist;
+        if (!wl || typeof wl !== "object" || !Number.isFinite(Number(wl.count))) continue;
+        known = true;
+        count += Number(wl.count);
+        for (const d of Object.values(recordMap(wl.drivers))) {
+            if (d && d.label) who.push(String(d.label));
+        }
+    }
+    if (!known) return "";
+    return ` · Waitlist: ${count}${who.length ? ` (${who.join(", ")})` : ""}`;
+}
+
+test("waitlist suffix shows count and initials, tolerating RTDB array shapes", () => {
+    const drivers = [{ label: "LK" }, { label: "louislec" }];
+    assert.equal(waitlistSuffix({ 1: { waitlist: { count: 2, drivers } } }), " · Waitlist: 2 (LK, louislec)");
+    assert.equal(
+        waitlistSuffix({ 1: { waitlist: { count: 2, drivers: { 0: drivers[0], 1: drivers[1] } } } }),
+        " · Waitlist: 2 (LK, louislec)"
+    );
+});
+
+test("empty RTDB waitlist (drivers dropped) shows 0; no data adds nothing", () => {
+    assert.equal(waitlistSuffix({ 1: { waitlist: { count: 0 } } }), " · Waitlist: 0");
+    assert.equal(waitlistSuffix({ 1: { ports: {} }, last_updated: "x" }), "");
+    assert.equal(waitlistSuffix(null), "");
+});

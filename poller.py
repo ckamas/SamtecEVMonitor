@@ -15,7 +15,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import aiohttp
 import firebase_admin
@@ -34,6 +34,11 @@ from python_chargepoint.exceptions import (
 # rotating across 5-minute polls instead of dying at ChargePoint's ~2hr cap.
 TOKEN_STATE_PATH = Path(
     os.getenv("CHARGEPOINT_TOKEN_STATE_PATH") or os.path.expanduser("~/.chargepoint_session_token")
+)
+
+# alias (portal username) -> initials, learned automatically; see learn/apply below.
+ALIAS_TABLE_PATH = Path(
+    os.getenv("CHARGEPOINT_ALIAS_TABLE_PATH") or os.path.expanduser("~/.chargepoint_alias_initials.json")
 )
 
 logging.basicConfig(
@@ -266,6 +271,154 @@ def enrich_stations_with_admin_sessions(
                 if val not in (None, ""):
                     sub[dst] = val
             sub["admin_observed_at"] = observed
+
+
+def load_alias_table(path: Path = None) -> Dict[str, str]:
+    """{alias.casefold(): initials}. Missing/corrupt file -> {} (it is only a convenience)."""
+    try:
+        data = json.loads((path or ALIAS_TABLE_PATH).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if k and v}
+
+
+def save_alias_table(table: Dict[str, str], path: Path = None) -> None:
+    path = path or ALIAS_TABLE_PATH
+    temporary_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as handle:
+            temporary_path = handle.name
+            os.fchmod(handle.fileno(), 0o600)
+            json.dump(table, handle, indent=1, sort_keys=True)
+        os.replace(temporary_path, path)
+        temporary_path = ""
+    except OSError as exc:
+        logger.warning("Could not save alias table: %s", exc)
+    finally:
+        if temporary_path:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+
+
+# Amps at/above which a car counts as actively charging. Mirrors ACTIVE_AMPS_MIN in index.html.
+ACTIVE_AMPS_MIN = 7.0
+
+
+def reconcile_ports_with_admin(
+    stations: Dict[str, Any], admin: Dict[str, Dict[str, Dict[str, Any]]]
+) -> int:
+    """
+    Let the admin portal correct public port status. Returns how many ports changed.
+
+    The public map feed can report a working station as "Unreachable"/"Unknown", or lag
+    behind, while the portal still shows a live session. For a port the portal has a
+    session on, when the public label is not already Charging/Complete:
+      - drawing >= ACTIVE_AMPS_MIN  -> "Charging"
+      - otherwise, if the public label is not "Available" -> "Complete" (plugged in, idle)
+      - "Available" with an idle session is ambiguous and left alone.
+    This only ever adds occupancy; it never clears a car the public feed reports.
+    Ports the public feed does not list are not invented.
+    """
+    changed = 0
+    for sid, sessions in (admin or {}).items():
+        entry = stations.get(str(sid))
+        if not isinstance(entry, dict) or entry.get("error") or entry.get("source") != "public":
+            continue
+        ports = entry.get("ports")
+        if not isinstance(ports, dict):
+            continue
+        for pk, sess in (sessions or {}).items():
+            pk_s = str(pk)
+            if pk_s not in ports or not isinstance(sess, dict):
+                continue
+            label = str(ports[pk_s])
+            if label in ("Charging", "Complete"):
+                continue
+            amps = sess.get("current_a")
+            if isinstance(amps, (int, float)) and amps >= ACTIVE_AMPS_MIN:
+                new = "Charging"
+            elif label != "Available":
+                new = "Complete"
+            else:
+                continue
+            logger.info(
+                "Station %s port %s: public status %r overridden to %r by admin portal "
+                "(%s A).", sid, pk_s, label, new, amps,
+            )
+            ports[pk_s] = new
+            changed += 1
+    return changed
+
+
+def admin_portal_state(admin: Dict[str, Any], stations: Dict[str, Any]) -> str:
+    """
+    "off" = portal not configured (or nothing it could cover), "ok" = read at least one
+    public station this poll, "fallback" = configured but unreadable (expired cookies,
+    bot protection, changed page): the dashboard is showing public status only.
+    """
+    try:
+        configured = admin_sessions.load_seed_auth_from_env() is not None
+    except admin_sessions.AdminPortalError:
+        configured = True  # configured but broken
+    public_ids = {
+        str(sid)
+        for sid, entry in stations.items()
+        if isinstance(entry, dict) and not entry.get("error") and entry.get("source") == "public"
+    }
+    if not configured or not public_ids:
+        return "off"
+    return "ok" if public_ids & set(admin or {}) else "fallback"
+
+
+def enrich_stations_with_waitlists(
+    stations: Dict[str, Any],
+    waitlists: Dict[str, Dict[str, Any]],
+    aliases: Dict[str, str] = None,
+) -> bool:
+    """
+    Attach stations[sid]["waitlist"] = {count, drivers:[{label, state}]}.
+
+    ``label`` is the driver's initials when the alias table knows that username, else the
+    whole username. ``aliases`` ({alias.casefold(): initials}) is updated in place with
+    anything newly learned from charging drivers; returns True if it changed.
+
+    The portal can report one shared waitlist from several stations, so a driver is
+    listed under the first station that reports them and counted once overall. Private
+    keys (``_id``, ``_learned``) are stripped and never written out.
+    """
+    aliases = {} if aliases is None else aliases
+    changed = False
+    for wl in (waitlists or {}).values():  # learn from every reply, even for skipped stations
+        for name, initials in ((wl or {}).get("_learned") or {}).items():
+            key = str(name).casefold()
+            if key and initials and aliases.get(key) != initials:
+                aliases[key] = str(initials)
+                changed = True
+
+    seen: Set[str] = set()
+    for sid, wl in (waitlists or {}).items():
+        entry = stations.get(str(sid))
+        if not (isinstance(entry, dict) and not entry.get("error") and isinstance(wl, dict)):
+            continue
+        drivers = []
+        for d in wl.get("drivers") or []:
+            ident = d.get("_id")
+            if ident is not None:
+                if ident in seen:
+                    continue
+                seen.add(ident)
+            name = str(d.get("name") or "")
+            drivers.append(
+                {"label": aliases.get(name.casefold()) or name or "?", "state": d.get("state", "")}
+            )
+        entry["waitlist"] = {"count": len(drivers), "drivers": drivers}
+    return changed
 
 
 def _iso_to_utc_ms(iso: str) -> int:
@@ -571,6 +724,7 @@ async def get_client(username: str, password: str, session_token: str) -> Charge
 
 async def fetch_admin_sessions(
     payload: Dict[str, Any],
+    waitlists: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """
     Optional admin-portal detail (start time, amps, driver initials) for public
@@ -594,7 +748,11 @@ async def fetch_admin_sessions(
     ]
     try:
         result = await asyncio.to_thread(
-            admin_sessions.fetch_sessions_for_stations, ids, seed
+            admin_sessions.fetch_sessions_for_stations,
+            ids,
+            seed,
+            None,
+            waitlists,
         )
     except admin_sessions.AdminSessionExpired as exc:
         logger.warning(
@@ -647,8 +805,15 @@ async def main() -> None:
         ref = db.reference("/stations")
         prev_root = ref.get() or {}
         payload = await poll_once(client, station_ids, home_ids)
+        # Portal first: it corrects public status before sessions/timers are derived from it.
+        waitlists: Dict[str, Dict[str, Any]] = {}
+        admin = await fetch_admin_sessions(payload, waitlists)
+        reconcile_ports_with_admin(payload, admin)
         enrich_stations_with_port_sessions(prev_root, payload)
-        enrich_stations_with_admin_sessions(payload, await fetch_admin_sessions(payload))
+        enrich_stations_with_admin_sessions(payload, admin)
+        aliases = load_alias_table()
+        if enrich_stations_with_waitlists(payload, waitlists, aliases):
+            save_alias_table(aliases)
         limit_raw = (os.getenv("CHARGING_LIMIT_MINUTES") or "120").strip()
         try:
             charging_limit_minutes = max(1, int(limit_raw))
@@ -661,6 +826,7 @@ async def main() -> None:
         root_payload: Dict[str, Any] = {
             "last_updated": last_updated,
             "charging_limit_minutes": charging_limit_minutes,
+            "admin_status": admin_portal_state(admin, payload),
             **payload,
         }
         logger.info("Writing %d station(s) to Firebase…", len(payload))

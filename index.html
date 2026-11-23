@@ -234,7 +234,7 @@
             return `Station ${entry.device_id ?? "?"}`;
         }
 
-        const META_KEYS = new Set(["last_updated", "charging_limit_minutes"]);
+        const META_KEYS = new Set(["last_updated", "charging_limit_minutes", "admin_status"]);
 
         /**
          * Firebase RTDB may return list-valued nodes for numeric-looking keys
@@ -610,6 +610,9 @@
 
         let lastRowsSorted = [];
         let lastPollerIso = null;
+        let lastWaitlistSuffix = "";
+        /** " · portal offline: public status only" when the admin portal is configured but unreadable. */
+        let lastAdminSuffix = "";
         /** Green: data this fresh. Orange: between fresh and offline. Red: older than offline. */
         const FRESH_MS = 5 * 60 * 1000;
         const OFFLINE_MS = 10 * 60 * 1000;
@@ -655,13 +658,13 @@
             const detail = `last polled ${relative} (${clockStr})`;
             if (age <= FRESH_MS) {
                 liveDot.className = "w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0";
-                liveLabel.textContent = `Online · ${detail}`;
+                liveLabel.textContent = `Online · ${detail}${lastWaitlistSuffix}${lastAdminSuffix}`;
             } else if (age <= OFFLINE_MS) {
                 liveDot.className = "w-2.5 h-2.5 rounded-full bg-samtec-orange shrink-0";
-                liveLabel.textContent = `Delayed · ${detail}`;
+                liveLabel.textContent = `Delayed · ${detail}${lastWaitlistSuffix}${lastAdminSuffix}`;
             } else {
                 liveDot.className = "w-2.5 h-2.5 rounded-full bg-stone-500 shrink-0";
-                liveLabel.textContent = `Stale · ${detail}`;
+                liveLabel.textContent = `Stale · ${detail}${lastWaitlistSuffix}${lastAdminSuffix}`;
             }
         }
 
@@ -696,10 +699,35 @@
             statusSummaryEl.textContent = line;
         }
 
+        /**
+         * " · Waitlist: 2 (AB, louislec)" from stations[*].waitlist (initials if known, else username),
+         * appended to the "Online · last polled" line. Empty when no station reported a waitlist (admin portal not
+         * configured/unreadable) so unknown is never shown as 0.
+         */
+        function waitlistSuffix(data) {
+            let known = false;
+            let count = 0;
+            const who = [];
+            for (const [id, entry] of Object.entries(data || {})) {
+                if (META_KEYS.has(id) || !entry || typeof entry !== "object" || entry.error) continue;
+                const wl = entry.waitlist;
+                if (!wl || typeof wl !== "object" || !Number.isFinite(Number(wl.count))) continue;
+                known = true;
+                count += Number(wl.count);
+                for (const d of Object.values(recordMap(wl.drivers))) {
+                    if (d && d.label) who.push(String(d.label));
+                }
+            }
+            if (!known) return "";
+            return ` · Waitlist: ${count}${who.length ? ` (${who.join(", ")})` : ""}`;
+        }
+
         function renderFromCache() {
             const data = lastStationPayload;
             if (!data) {
                 lastPollerIso = null;
+                lastWaitlistSuffix = "";
+                lastAdminSuffix = "";
                 lastRowsSorted = [];
                 if (statusSummaryEl) statusSummaryEl.textContent = "—";
                 refreshLiveIndicator();
@@ -708,6 +736,9 @@
                 return;
             }
             lastPollerIso = data.last_updated ?? null;
+            lastWaitlistSuffix = waitlistSuffix(data);
+            lastAdminSuffix =
+                data.admin_status === "fallback" ? " · admin portal offline: public status only" : "";
             const now = Date.now();
             const annotatedStable = annotateRows(data, now);
             const slots = stallSlotsFromRows(annotatedStable);

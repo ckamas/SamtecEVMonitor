@@ -19,6 +19,8 @@ export CHARGEPOINT_TOKEN_STATE_PATH="$STATE/session_token"
 # Optional admin-portal detail (start time / amps / driver initials). Seed cookies are
 # pushed to $STATE/admin_cookie; the poller keeps the rotated copy in admin_cookie_state.
 export CHARGEPOINT_ADMIN_STATE_PATH="$STATE/admin_cookie_state"
+# Waitlist alias -> initials table, learned automatically (safe to edit by hand).
+export CHARGEPOINT_ALIAS_TABLE_PATH="$STATE/alias_initials.json"
 [ -s "$STATE/admin_cookie" ] && export CHARGEPOINT_ADMIN_COOKIE_FILE="$STATE/admin_cookie"
 
 log() { printf '%s [run] %s\n' "$(date +%H:%M:%S)" "$*"; }
