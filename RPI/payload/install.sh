@@ -70,7 +70,7 @@ WantedBy=multi-user.target
 EOF
 cat >/etc/systemd/system/chargepoint-token.service <<EOF
 [Unit]
-Description=ChargePoint token paste page (port 8081)
+Description=ChargePoint admin cookie paste page (port 8081)
 After=network-online.target
 
 [Service]

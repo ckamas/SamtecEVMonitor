@@ -12,4 +12,4 @@ src="${1:-admin_curl.txt}"
 if [ "$src" = "-" ]; then data="$(cat)"; else data="$(cat "$src")"; fi
 [ "${#data}" -ge 50 ] || { echo "cookie data looks empty/too short (${#data} chars)" >&2; exit 1; }
 printf '%s\n' "$data" | $SSH "$PI_HOST" 'umask 077; cat > /var/lib/chargepoint/admin_cookie.new && mv /var/lib/chargepoint/admin_cookie.new /var/lib/chargepoint/admin_cookie && rm -f /var/lib/chargepoint/admin_cookie_state'
-echo "admin cookies pushed to $PI_HOST (takes effect after the service restarts: ./RPI/update.sh --service)"
+echo "admin cookies pushed to $PI_HOST; Pi polls within ~5s. Status: http://${PI_HOST#*@}:8081/"

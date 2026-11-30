@@ -2,11 +2,14 @@
 """
 Fetch ChargePoint station status once and push to Firebase Realtime Database (/stations).
 Run in a loop on the Raspberry Pi (RPI/payload/run.sh) or locally by setting the same env vars.
+
+Everything comes from the ChargePoint admin portal (admin_sessions.py): port status,
+reachability, and live session detail. It needs org-admin cookies
+(CHARGEPOINT_ADMIN_COOKIE or CHARGEPOINT_ADMIN_COOKIE_FILE); there is no driver login.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -15,26 +18,12 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set
 
-import aiohttp
 import firebase_admin
 from firebase_admin import credentials, db
 
 import admin_sessions
-from python_chargepoint import ChargePoint
-from python_chargepoint.exceptions import (
-    DatadomeCaptcha,
-    InvalidSession,
-    LoginError,
-)
-
-# Persisted on the runner's local disk (NOT inside the repo checkout, which
-# actions/checkout wipes clean every run) so the coulomb_sess cookie can keep
-# rotating across 5-minute polls instead of dying at ChargePoint's ~2hr cap.
-TOKEN_STATE_PATH = Path(
-    os.getenv("CHARGEPOINT_TOKEN_STATE_PATH") or os.path.expanduser("~/.chargepoint_session_token")
-)
 
 # alias (portal username) -> initials, learned automatically; see learn/apply below.
 ALIAS_TABLE_PATH = Path(
@@ -66,7 +55,9 @@ def _status_tokens(status: str, status_v2: str) -> Set[str]:
 
 def _normalize_port_status(status: str, status_v2: str) -> str:
     """
-    Map ChargePoint API strings to: Available | Charging | Complete | Unavailable.
+    Map ChargePoint status strings to: Available | Charging | Complete | Unavailable.
+    The admin portal prints e.g. AVAILABLE / OCCUPIED (a car is plugged in, whether or
+    not it is drawing current: that is decided from the session's amps).
     Unknown values are passed through in Title Case for visibility.
 
     Matching is token-based so substrings cannot false-positive: e.g.
@@ -87,11 +78,13 @@ def _normalize_port_status(status: str, status_v2: str) -> str:
     }:
         return "Complete"
 
-    if tokens & {"fault", "offline", "unavailable"} or tokens == {"unknown"}:
+    if (
+        tokens & {"fault", "faulted", "offline", "unavailable", "unreachable"}
+        or {"out", "service"} <= tokens
+        or tokens == {"unknown"}
+    ):
         return "Unavailable"
 
-    # "not charging" is idle on the public mapcache path; home chargers handle
-    # plugged-in NOT_CHARGING separately via is_plugged_in.
     if "not" in tokens and "charging" in tokens:
         return "Available"
 
@@ -116,33 +109,6 @@ def _normalize_port_status(status: str, status_v2: str) -> str:
         return "Available"
 
     return (status_v2 or status or "Unknown").replace("_", " ").title()
-
-
-def _collect_ports_from_station_json(data: Dict[str, Any]) -> List[Tuple[int, str]]:
-    """Extract (outlet_number, normalized_status) from mapcache station info JSON."""
-    out: List[Tuple[int, str]] = []
-
-    ports_info = data.get("portsInfo") or data.get("ports_info") or {}
-    port_list = ports_info.get("ports") or []
-
-    for p in port_list:
-        num = int(p.get("outletNumber") or p.get("outlet_number") or 0)
-        st = str(p.get("status") or "")
-        st2 = str(p.get("statusV2") or p.get("status_v2") or "")
-        label = _normalize_port_status(st, st2)
-        key = num if num else len(out) + 1
-        out.append((key, label))
-
-    if not out:
-        for p in data.get("ports") or []:
-            num = int(p.get("outletNumber") or p.get("outlet_number") or 0)
-            st = str(p.get("status") or "")
-            st2 = str(p.get("statusV2") or p.get("status_v2") or "")
-            label = _normalize_port_status(st, st2)
-            key = num if num else len(out) + 1
-            out.append((key, label))
-
-    return out
 
 
 def _rtdb_map(obj: Any) -> Dict[str, Any]:
@@ -232,7 +198,7 @@ def enrich_stations_with_admin_sessions(
     """
     Merge admin-portal session details into stations[sid]["port_sessions"][port].
 
-    The public status stays authoritative for *whether* a port is occupied; admin
+    The port status stays authoritative for *whether* a port is occupied; session
     data only adds detail to ports that already have a session entry. The portal's
     real start time replaces the poller's "first seen" guess (which is late for cars
     that were already plugged in when polling began).
@@ -249,7 +215,7 @@ def enrich_stations_with_admin_sessions(
         for pk, adm in (ports or {}).items():
             sub = psessions.get(str(pk))
             if not isinstance(sub, dict):
-                continue  # port not occupied per public status: ignore stale admin row
+                continue  # port not occupied per its status: ignore stale session row
             started = adm.get("started_at")
             if started:
                 try:
@@ -314,21 +280,22 @@ def reconcile_ports_with_admin(
     stations: Dict[str, Any], admin: Dict[str, Dict[str, Dict[str, Any]]]
 ) -> int:
     """
-    Let the admin portal correct public port status. Returns how many ports changed.
+    Let a port's live session correct its status label. Returns how many ports changed.
 
-    The public map feed can report a working station as "Unreachable"/"Unknown", or lag
-    behind, while the portal still shows a live session. For a port the portal has a
-    session on, when the public label is not already Charging/Complete:
+    The portal's port status can say "Unavailable"/"Unknown" (station unreachable) or
+    lag behind while the Sessions tab still shows a live session. For a port with a
+    session, when the label is not already Charging/Complete:
       - drawing >= ACTIVE_AMPS_MIN  -> "Charging"
-      - otherwise, if the public label is not "Available" -> "Complete" (plugged in, idle)
+      - otherwise, if the label is not "Available" -> "Complete" (plugged in, idle)
       - "Available" with an idle session is ambiguous and left alone.
-    This only ever adds occupancy; it never clears a car the public feed reports.
-    Ports the public feed does not list are not invented.
+    This only ever adds occupancy; it never clears a car the port status reports.
+    Ports the station does not list are not invented.
+    ``admin`` is {station_id: {port: session}}.
     """
     changed = 0
     for sid, sessions in (admin or {}).items():
         entry = stations.get(str(sid))
-        if not isinstance(entry, dict) or entry.get("error") or entry.get("source") != "public":
+        if not isinstance(entry, dict) or entry.get("error") or entry.get("source") != "admin":
             continue
         ports = entry.get("ports")
         if not isinstance(ports, dict):
@@ -348,32 +315,12 @@ def reconcile_ports_with_admin(
             else:
                 continue
             logger.info(
-                "Station %s port %s: public status %r overridden to %r by admin portal "
+                "Station %s port %s: status %r overridden to %r by its live session "
                 "(%s A).", sid, pk_s, label, new, amps,
             )
             ports[pk_s] = new
             changed += 1
     return changed
-
-
-def admin_portal_state(admin: Dict[str, Any], stations: Dict[str, Any]) -> str:
-    """
-    "off" = portal not configured (or nothing it could cover), "ok" = read at least one
-    public station this poll, "fallback" = configured but unreadable (expired cookies,
-    bot protection, changed page): the dashboard is showing public status only.
-    """
-    try:
-        configured = admin_sessions.load_seed_auth_from_env() is not None
-    except admin_sessions.AdminPortalError:
-        configured = True  # configured but broken
-    public_ids = {
-        str(sid)
-        for sid, entry in stations.items()
-        if isinstance(entry, dict) and not entry.get("error") and entry.get("source") == "public"
-    }
-    if not configured or not public_ids:
-        return "off"
-    return "ok" if public_ids & set(admin or {}) else "fallback"
 
 
 def enrich_stations_with_waitlists(
@@ -498,81 +445,63 @@ def enrich_policy_complete_since(
         entry["port_sessions"] = psessions
 
 
-async def fetch_public_station(
-    client: ChargePoint, station_id: int
-) -> Dict[str, Any]:
+KNOWN_PORT_LABELS = ("Available", "Charging", "Complete", "Unavailable")
+
+
+def build_station_entry(sid: str, station: Dict[str, Any], now_iso: str) -> Dict[str, Any]:
     """
-    GET mapcache v3/station/info as raw JSON. Deliberately bypasses the
-    library's get_station()/StationInfo model (reaches into client._request)
-    because StationInfo doesn't expose the per-port outlet detail we need.
+    /stations/<sid> entry from admin_sessions.read_station() output.
+
+    Every port the station has is listed (from Port Status, padded to Number of Ports),
+    so idle ports show as Available. When the portal says the station is not
+    REACHABLE, its port statuses are stale and every port is "Unavailable"
+    (reconcile_ports_with_admin can still mark a port with a live session occupied).
     """
-    url = (
-        client.global_config.endpoints.mapcache_endpoint / "v3/station/info"
-    ).update_query({"deviceId": str(station_id), "use_cache": "false"})
-    response = await client._request("GET", url)
-    await client._raise_for_status(
-        response, f"Station info failed for device {station_id}"
-    )
-    return await response.json()
+    status = station.get("status") or {}
+    network = status.get("network_status")
+    reachable = network is None or network == "REACHABLE"
 
+    raw_ports: Dict[str, str] = {str(k): str(v) for k, v in (status.get("ports") or {}).items()}
+    count = status.get("port_count")
+    if isinstance(count, int):
+        for n in range(1, count + 1):
+            raw_ports.setdefault(str(n), "")
 
-async def fetch_home_charger_status(
-    client: ChargePoint, device_id: int
-) -> Dict[str, Any]:
-    """Home Flex / Panda status — single logical port from charging_status."""
-    hs = await client.get_home_charger_status(device_id)
-    raw = hs.charging_status.upper()
-    plugged_in = bool(getattr(hs, "is_plugged_in", False))
-    if raw == "AVAILABLE":
-        label = "Available"
-    elif raw == "CHARGING":
-        label = "Charging"
-    elif raw == "NOT_CHARGING":
-        # Finished / scheduled-off but still plugged in must stay occupied so
-        # the co-op "move the car" timer and metadata are not wiped.
-        label = "Complete" if plugged_in else "Available"
-    else:
-        label = _normalize_port_status(raw, "")
-        if label == "Available" and plugged_in:
-            label = "Complete"
-    name_parts = [hs.brand or "", hs.model or ""]
-    name = " ".join(x for x in name_parts if x).strip() or f"HomeCharger-{device_id}"
-    return {
-        "device_id": device_id,
-        "name": [name],
-        "source": "home_charger",
-        "ports": {"1": label},
+    ports: Dict[str, str] = {}
+    for pk in sorted(raw_ports, key=lambda k: int(k) if k.isdigit() else 0):
+        label = _normalize_port_status(raw_ports[pk], "") if reachable else "Unavailable"
+        if label not in KNOWN_PORT_LABELS:
+            logger.warning(
+                "Station %s port %s: unrecognised portal status %r (shown as %r).",
+                sid, pk, raw_ports[pk], label,
+            )
+        ports[pk] = label
+
+    entry: Dict[str, Any] = {
+        "device_id": int(sid) if str(sid).isdigit() else sid,
+        "name": status.get("name") or [],
+        "station_status": status.get("station_status"),
+        "network_status": network,
+        "ports": ports,
+        "source": "admin",
+        "updated_at": now_iso,
     }
+    return {k: v for k, v in entry.items() if v is not None}
 
 
-async def build_station_payload(
-    client: ChargePoint, station_id: int, home_ids: set
+def stations_from_portal(
+    station_ids: List[int], portal: Dict[str, Dict[str, Any]], now_iso: str
 ) -> Dict[str, Any]:
-    # Home Flex chargers use the panda/mobile status API; public posts use mapcache.
-    if station_id in home_ids:
-        data = await fetch_home_charger_status(client, station_id)
-        data["updated_at"] = datetime.now(timezone.utc).isoformat()
-        return data
-
-    raw = await fetch_public_station(client, station_id)
-
-    ports_map: Dict[str, str] = {}
-    for outlet_num, label in _collect_ports_from_station_json(raw):
-        key = str(outlet_num if outlet_num else len(ports_map) + 1)
-        ports_map[key] = label
-
-    name = raw.get("name") or []
-    if isinstance(name, str):
-        name = [name]
-
-    return {
-        "device_id": station_id,
-        "name": name,
-        "station_status": raw.get("stationStatus") or raw.get("station_status"),
-        "ports": ports_map,
-        "source": "public",
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
+    """One entry per configured station; ones the portal could not read get an error entry."""
+    stations: Dict[str, Any] = {}
+    for sid in station_ids:
+        key = str(sid)
+        station = (portal or {}).get(key)
+        if station is None:
+            stations[key] = {"error": "admin portal page unreadable", "updated_at": now_iso}
+        else:
+            stations[key] = build_station_entry(key, station, now_iso)
+    return stations
 
 
 def init_firebase(database_url: str) -> None:
@@ -601,251 +530,77 @@ def init_firebase(database_url: str) -> None:
     firebase_admin.initialize_app(cred, {"databaseURL": database_url})
 
 
-async def poll_once(client: ChargePoint, station_ids: List[int], home_ids: set) -> Dict[str, Any]:
-    stations: Dict[str, Any] = {}
-    for sid in station_ids:
-        try:
-            stations[str(sid)] = await build_station_payload(client, sid, home_ids)
-        except Exception as exc:
-            logger.exception("Failed to fetch station %s: %s", sid, exc)
-            stations[str(sid)] = {
-                "error": str(exc),
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-    return stations
-
-
-def _load_saved_token() -> str:
-    try:
-        return TOKEN_STATE_PATH.read_text().strip()
-    except OSError:
-        return ""
-
-
-def _save_token(token: str) -> None:
-    if not token:
-        return
-    temporary_path = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            dir=TOKEN_STATE_PATH.parent,
-            prefix=f".{TOKEN_STATE_PATH.name}.",
-            delete=False,
-        ) as temporary_file:
-            temporary_file.write(token)
-            temporary_path = temporary_file.name
-        os.chmod(temporary_path, 0o600)
-        os.replace(temporary_path, TOKEN_STATE_PATH)
-    except OSError as exc:
-        logger.warning("Could not persist refreshed session token: %s", exc)
-    finally:
-        if temporary_path:
-            try:
-                os.unlink(temporary_path)
-            except FileNotFoundError:
-                pass
-
-
-async def _create_client(username: str, token: str = "") -> ChargePoint:
-    """Create a client without leaking its aiohttp session if setup fails."""
-    session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar())
-    try:
-        client = await ChargePoint.create(
-            username=username,
-            coulomb_token=token,
-            session=session,
-        )
-    except BaseException:
-        await session.close()
-        raise
-
-    # ChargePoint does not own caller-supplied sessions. Transfer ownership so
-    # the existing client.close() cleanup also closes this session.
-    client._owns_session = True
-    return client
-
-
-async def get_client(username: str, password: str, session_token: str) -> ChargePoint:
-    """
-    Prefer the last coulomb_sess token this poller saved, using the environment
-    token only to bootstrap or recover from invalid local state.
-    ChargePoint reissues coulomb_sess with a fresh ~2hr Max-Age on every
-    authenticated response, so as long as this poller keeps running on an
-    interval shorter than that, persisting the rotated token keeps the
-    session alive indefinitely without ever needing to re-login.
-    """
-    token_candidates = (
-        ("persisted", _load_saved_token()),
-        ("environment", session_token),
-    )
-    attempted_tokens = set()
-    for source, token in token_candidates:
-        if not token or token in attempted_tokens:
-            continue
-        attempted_tokens.add(token)
-        try:
-            client = await _create_client(username, token)
-            logger.info("Logged in to ChargePoint using %s session token.", source)
-            return client
-        except InvalidSession as exc:
-            logger.warning(
-                "%s session token was rejected (%s).",
-                source.capitalize(),
-                exc,
-            )
-
-    if not password:
-        raise SystemExit(
-            "No valid session token available and CHARGEPOINT_PASS is not set. "
-            "Capture a fresh coulomb_sess cookie from a logged-in browser and set "
-            "CHARGEPOINT_SESSION_TOKEN (see .env.example)."
-        )
-
-    client = await _create_client(username)
-    try:
-        await client.login_with_password(password)
-    except DatadomeCaptcha:
-        logger.error(
-            "ChargePoint blocked password login with a Datadome captcha. "
-            "Set CHARGEPOINT_SESSION_TOKEN to a fresh coulomb_sess value captured "
-            "from a browser (see .env.example); the poller uses it without hitting "
-            "the login endpoint."
-        )
-        await client.close()
-        raise
-    except LoginError:
-        logger.error("Failed to authenticate to ChargePoint with password.")
-        await client.close()
-        raise
-    logger.info("Logged in to ChargePoint using password.")
-    return client
-
-
-async def fetch_admin_sessions(
-    payload: Dict[str, Any],
-    waitlists: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> Dict[str, Dict[str, Dict[str, Any]]]:
-    """
-    Optional admin-portal detail (start time, amps, driver initials) for public
-    stations. Returns {} when not configured or on any failure: the normal poll must
-    never break because of this extra source.
-    """
-    try:
-        seed = admin_sessions.load_seed_auth_from_env()
-    except admin_sessions.AdminPortalError as exc:
-        logger.warning("Admin portal cookies unusable: %s", exc)
-        return {}
-    if seed is None:
-        return {}
-    ids = [
-        int(sid)
-        for sid, entry in payload.items()
-        if isinstance(entry, dict)
-        and not entry.get("error")
-        and entry.get("source") == "public"
-        and str(sid).isdigit()
-    ]
-    try:
-        result = await asyncio.to_thread(
-            admin_sessions.fetch_sessions_for_stations,
-            ids,
-            seed,
-            None,
-            waitlists,
-        )
-    except admin_sessions.AdminSessionExpired as exc:
-        logger.warning(
-            "Admin portal session expired (%s). Capture fresh cookies from "
-            "na.chargepoint.com and update CHARGEPOINT_ADMIN_COOKIE / "
-            "CHARGEPOINT_ADMIN_COOKIE_FILE; continuing without admin details.",
-            exc,
-        )
-        return {}
-    except Exception as exc:  # parsing/network surprises must not kill the poll
-        logger.warning("Admin portal fetch failed: %s", exc)
-        return {}
-    logger.info("Admin portal detail read for %d station(s).", len(result))
-    return result
-
-
-async def main() -> None:
+def main() -> None:
     # Configuration from the environment (.env locally, the Pi's env files on the kiosk)
-    username = (os.getenv("CHARGEPOINT_USER") or "").strip()
-    password = os.getenv("CHARGEPOINT_PASS") or ""
-    session_token = (os.getenv("CHARGEPOINT_SESSION_TOKEN") or "").strip()
     station_raw = (os.getenv("CHARGEPOINT_STATION_IDS") or "").strip()
     database_url = (os.getenv("FIREBASE_DATABASE_URL") or "").strip()
 
-    if not username:
-        logger.error("Set CHARGEPOINT_USER (ChargePoint login email or username).")
-        sys.exit(1)
-    if not password and not session_token and not TOKEN_STATE_PATH.exists():
-        logger.error(
-            "Set CHARGEPOINT_PASS and/or CHARGEPOINT_SESSION_TOKEN "
-            "(session cookie if you use SSO / 2FA)."
-        )
-        sys.exit(1)
     if not station_raw:
         logger.error("Set CHARGEPOINT_STATION_IDS (comma-separated device IDs).")
+        sys.exit(1)
+    try:
+        seed = admin_sessions.load_seed_auth_from_env()
+    except admin_sessions.AdminPortalError as exc:
+        logger.error("Admin portal cookies unusable: %s", exc)
+        sys.exit(1)
+    if seed is None:
+        logger.error(
+            "Set CHARGEPOINT_ADMIN_COOKIE_FILE (a 'Copy as cURL' of a na.chargepoint.com "
+            "station_info_view request) or CHARGEPOINT_ADMIN_COOKIE."
+        )
         sys.exit(1)
 
     station_ids = _parse_station_ids(station_raw)
     init_firebase(database_url)
 
-    logger.info("Logging in to ChargePoint…")
-    client = await get_client(username, password, session_token)
+    waitlists: Dict[str, Dict[str, Any]] = {}
     try:
-        try:
-            home_ids = set(await client.get_home_chargers())
-        except Exception as exc:
-            logger.warning("Could not list home chargers: %s", exc)
-            home_ids = set()
-
-        ref = db.reference("/stations")
-        prev_root = ref.get() or {}
-        payload = await poll_once(client, station_ids, home_ids)
-        # Portal first: it corrects public status before sessions/timers are derived from it.
-        waitlists: Dict[str, Dict[str, Any]] = {}
-        admin = await fetch_admin_sessions(payload, waitlists)
-        reconcile_ports_with_admin(payload, admin)
-        enrich_stations_with_port_sessions(prev_root, payload)
-        enrich_stations_with_admin_sessions(payload, admin)
-        aliases = load_alias_table()
-        if enrich_stations_with_waitlists(payload, waitlists, aliases):
-            save_alias_table(aliases)
-        limit_raw = (os.getenv("CHARGING_LIMIT_MINUTES") or "120").strip()
-        try:
-            charging_limit_minutes = max(1, int(limit_raw))
-        except ValueError:
-            charging_limit_minutes = 120
-
-        enrich_policy_complete_since(prev_root, payload, charging_limit_minutes)
-
-        last_updated = datetime.now(timezone.utc).isoformat()
-        root_payload: Dict[str, Any] = {
-            "last_updated": last_updated,
-            "charging_limit_minutes": charging_limit_minutes,
-            "admin_status": admin_portal_state(admin, payload),
-            **payload,
-        }
-        logger.info("Writing %d station(s) to Firebase…", len(payload))
-        ref.set(root_payload)
-
-        logger.info(
-            "Updated /stations (last_updated=%s): %s",
-            last_updated,
-            json.dumps(payload, default=str)[:500],
+        portal = admin_sessions.fetch_stations(station_ids, seed, None, waitlists)
+    except admin_sessions.AdminSessionExpired as exc:
+        logger.error(
+            "Admin portal session expired (%s). Capture fresh cookies from "
+            "na.chargepoint.com and push them (RPI/push-admin-cookie.sh or the :8081 page).",
+            exc,
         )
-        logger.info("Done.")
-    finally:
-        try:
-            # Authenticated responses rotate coulomb_sess. Persist the latest
-            # value even when a downstream Firebase operation fails.
-            _save_token(client.coulomb_token or "")
-        finally:
-            await client.close()
+        sys.exit(1)
+    logger.info("Admin portal read %d of %d station(s).", len(portal), len(station_ids))
+
+    ref = db.reference("/stations")
+    prev_root = ref.get() or {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    payload = stations_from_portal(station_ids, portal, now_iso)
+    sessions = {sid: st.get("sessions") or {} for sid, st in portal.items()}
+    # Live sessions correct port labels before session clocks/timers are derived from them.
+    reconcile_ports_with_admin(payload, sessions)
+    enrich_stations_with_port_sessions(prev_root, payload)
+    enrich_stations_with_admin_sessions(payload, sessions)
+    aliases = load_alias_table()
+    if enrich_stations_with_waitlists(payload, waitlists, aliases):
+        save_alias_table(aliases)
+    limit_raw = (os.getenv("CHARGING_LIMIT_MINUTES") or "120").strip()
+    try:
+        charging_limit_minutes = max(1, int(limit_raw))
+    except ValueError:
+        charging_limit_minutes = 120
+
+    enrich_policy_complete_since(prev_root, payload, charging_limit_minutes)
+
+    last_updated = datetime.now(timezone.utc).isoformat()
+    root_payload: Dict[str, Any] = {
+        "last_updated": last_updated,
+        "charging_limit_minutes": charging_limit_minutes,
+        **payload,
+    }
+    logger.info("Writing %d station(s) to Firebase…", len(payload))
+    ref.set(root_payload)
+
+    logger.info(
+        "Updated /stations (last_updated=%s): %s",
+        last_updated,
+        json.dumps(payload, default=str)[:500],
+    )
+    logger.info("Done.")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

@@ -1,6 +1,5 @@
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import MagicMock, patch
 
 import poller
 
@@ -26,43 +25,16 @@ class NormalizePortStatusTests(unittest.TestCase):
         self.assertEqual(poller._normalize_port_status("IN_USE", ""), "Charging")
         self.assertEqual(poller._normalize_port_status("fully_charged", ""), "Complete")
 
+    def test_admin_portal_words(self):
+        self.assertEqual(poller._normalize_port_status("OCCUPIED", ""), "Charging")
+        self.assertEqual(poller._normalize_port_status("AVAILABLE", ""), "Available")
+        for word in ("UNREACHABLE", "FAULTED", "OUT OF SERVICE", "OUT_OF_SERVICE"):
+            self.assertEqual(poller._normalize_port_status(word, ""), "Unavailable", word)
+        self.assertEqual(poller._normalize_port_status("", ""), "Unknown")
+
     def test_not_charging_and_inactive_avoid_substring_false_positives(self):
         self.assertEqual(poller._normalize_port_status("NOT_CHARGING", ""), "Available")
         self.assertEqual(poller._normalize_port_status("INACTIVE", ""), "Inactive")
-
-
-class HomeChargerStatusTests(unittest.IsolatedAsyncioTestCase):
-    async def test_not_charging_while_plugged_in_is_complete(self):
-        client = SimpleNamespace(
-            get_home_charger_status=AsyncMock(
-                return_value=SimpleNamespace(
-                    charging_status="NOT_CHARGING",
-                    is_plugged_in=True,
-                    brand="ChargePoint",
-                    model="Home Flex",
-                )
-            )
-        )
-
-        payload = await poller.fetch_home_charger_status(client, 99)
-
-        self.assertEqual(payload["ports"]["1"], "Complete")
-
-    async def test_not_charging_while_unplugged_is_available(self):
-        client = SimpleNamespace(
-            get_home_charger_status=AsyncMock(
-                return_value=SimpleNamespace(
-                    charging_status="NOT_CHARGING",
-                    is_plugged_in=False,
-                    brand="ChargePoint",
-                    model="Home Flex",
-                )
-            )
-        )
-
-        payload = await poller.fetch_home_charger_status(client, 99)
-
-        self.assertEqual(payload["ports"]["1"], "Available")
 
 
 class OccupancyClearingTests(unittest.TestCase):
@@ -123,7 +95,7 @@ class AdminSessionMergeTests(unittest.TestCase):
     def _stations(self, port2="Charging"):
         return {
             "99037": {
-                "source": "public",
+                "source": "admin",
                 "ports": {"1": "Available", "2": port2},
                 # as produced by enrich_stations_with_port_sessions (first-seen guess)
                 "port_sessions": {"2": {"started_at": "2026-11-20T22:50:00+00:00"}}
@@ -193,7 +165,7 @@ class AdminSessionMergeTests(unittest.TestCase):
         st = self._stations()
         poller.enrich_stations_with_admin_sessions(st, self.ADMIN, self.NOW)
         prev_root = {"99037": dict(st["99037"])}
-        nxt = {"99037": {"source": "public", "ports": {"1": "Available", "2": "Charging"}}}
+        nxt = {"99037": {"source": "admin", "ports": {"1": "Available", "2": "Charging"}}}
         poller.enrich_stations_with_port_sessions(prev_root, nxt)
         self.assertEqual(
             nxt["99037"]["port_sessions"]["2"]["started_at"], "2026-11-20T22:32:43+00:00"
@@ -268,7 +240,7 @@ class AliasTableTests(unittest.TestCase):
 
 
 class AdminReconcileTests(unittest.TestCase):
-    def _st(self, label, source="public"):
+    def _st(self, label, source="admin"):
         return {"1": {"source": source, "ports": {"1": label, "2": "Available"}}}
 
     def test_unreachable_with_live_current_becomes_charging(self):
@@ -303,28 +275,102 @@ class AdminReconcileTests(unittest.TestCase):
         self.assertEqual(sorted(st["1"]["ports"]), ["1", "2"])
         self.assertEqual(st["1"]["ports"]["2"], "Available")
 
-    def test_skips_home_error_and_missing_stations(self):
-        for st in (self._st("Unreachable", source="home_charger"),
+    def test_skips_other_sources_errors_and_missing_stations(self):
+        for st in (self._st("Unreachable", source="other"),
                    {"1": {"error": "x", "ports": {"1": "Unreachable"}}}):
             self.assertEqual(poller.reconcile_ports_with_admin(st, {"1": {"1": {"current_a": 20.0}}}), 0)
         self.assertEqual(poller.reconcile_ports_with_admin(self._st("Unreachable"), {"7": {"1": {}}}), 0)
         self.assertEqual(poller.reconcile_ports_with_admin(self._st("Unreachable"), None), 0)
 
 
-class AdminPortalStateTests(unittest.TestCase):
-    PUB = {"1": {"source": "public", "ports": {}}, "h": {"source": "home_charger", "ports": {}}}
+class StationEntryTests(unittest.TestCase):
+    NOW = "2026-11-30T21:00:00+00:00"
 
-    def _state(self, env, admin, stations=None):
-        from unittest.mock import patch
-        with patch.dict("os.environ", env, clear=True):
-            return poller.admin_portal_state(admin, stations if stations is not None else self.PUB)
+    @staticmethod
+    def _portal(ports, count=2, network="REACHABLE", sessions=None):
+        return {"status": {"name": ["SAMTEC", "SAMTEC 01"], "port_count": count,
+                           "station_status": "OCCUPIED", "network_status": network,
+                           "ports": ports},
+                "sessions": sessions or {}}
 
-    def test_off_when_not_configured_or_no_public_stations(self):
-        self.assertEqual(self._state({}, {}), "off")
-        self.assertEqual(self._state({"CHARGEPOINT_ADMIN_COOKIE": "a=1"}, {}, {"h": {"source": "home_charger"}}), "off")
+    def test_entry_shape_and_labels(self):
+        e = poller.build_station_entry("99037", self._portal({"1": "OCCUPIED", "2": "AVAILABLE"}), self.NOW)
+        self.assertEqual(e, {
+            "device_id": 99037, "name": ["SAMTEC", "SAMTEC 01"], "station_status": "OCCUPIED",
+            "network_status": "REACHABLE", "ports": {"1": "Charging", "2": "Available"},
+            "source": "admin", "updated_at": self.NOW,
+        })
 
-    def test_ok_when_a_public_station_was_read_else_fallback(self):
-        env = {"CHARGEPOINT_ADMIN_COOKIE": "a=1"}
-        self.assertEqual(self._state(env, {"1": {}}), "ok")  # empty sessions still means read OK
-        self.assertEqual(self._state(env, {}), "fallback")
-        self.assertEqual(self._state(env, {"h": {}}), "fallback")
+    def test_missing_port_padded_from_count_as_unknown(self):
+        e = poller.build_station_entry("1", self._portal({"1": "AVAILABLE"}, count=2), self.NOW)
+        self.assertEqual(e["ports"], {"1": "Available", "2": "Unknown"})
+
+    def test_unreachable_station_marks_every_port_unavailable(self):
+        e = poller.build_station_entry("1", self._portal({"1": "AVAILABLE", "2": "OCCUPIED"},
+                                                         network="UNREACHABLE"), self.NOW)
+        self.assertEqual(e["ports"], {"1": "Unavailable", "2": "Unavailable"})
+
+    def test_unknown_word_is_logged_and_passed_through(self):
+        with self.assertLogs(poller.logger, "WARNING"):
+            e = poller.build_station_entry("1", self._portal({"1": "RESERVED"}, count=1), self.NOW)
+        self.assertEqual(e["ports"], {"1": "Reserved"})
+
+    def test_none_fields_are_left_out(self):
+        e = poller.build_station_entry("1", {"status": {"ports": {"1": "AVAILABLE"}}}, self.NOW)
+        self.assertNotIn("station_status", e)
+        self.assertNotIn("network_status", e)
+        self.assertEqual(e["name"], [])
+
+    def test_unread_station_gets_error_entry(self):
+        out = poller.stations_from_portal([1, 2], {"1": self._portal({"1": "AVAILABLE"})}, self.NOW)
+        self.assertEqual(out["1"]["ports"]["1"], "Available")
+        self.assertEqual(out["2"], {"error": "admin portal page unreadable", "updated_at": self.NOW})
+
+
+class MainTests(unittest.TestCase):
+    ENV = {"CHARGEPOINT_STATION_IDS": "99037,1958701",
+           "FIREBASE_DATABASE_URL": "http://127.0.0.1:9000/?ns=x",
+           "CHARGEPOINT_ADMIN_COOKIE": "auth-session=a"}
+
+    PORTAL = {
+        "99037": {"status": {"name": ["SAMTEC", "SAMTEC 01"], "port_count": 2,
+                             "network_status": "REACHABLE",
+                             "ports": {"1": "OCCUPIED", "2": "AVAILABLE"}},
+                  "sessions": {"1": {"driver_initials": "CK", "current_a": 30.0,
+                                     "started_at": "2026-11-30T19:00:00+00:00"}}},
+    }
+
+    def _run(self, fetch):
+        ref = MagicMock()
+        ref.get.return_value = {}
+        with patch.dict("os.environ", self.ENV, clear=True), \
+             patch.object(poller, "init_firebase"), \
+             patch.object(poller.db, "reference", return_value=ref), \
+             patch.object(poller, "load_alias_table", return_value={}), \
+             patch.object(poller, "save_alias_table"), \
+             patch.object(poller.admin_sessions, "fetch_stations", side_effect=fetch) as f:
+            poller.main()
+        return ref, f
+
+    def test_writes_portal_data_without_any_driver_login(self):
+        ref, f = self._run(lambda *a, **k: self.PORTAL)
+        self.assertEqual(f.call_args[0][0], [99037, 1958701])
+        root = ref.set.call_args[0][0]
+        self.assertNotIn("admin_status", root)
+        st = root["99037"]
+        self.assertEqual(st["ports"], {"1": "Charging", "2": "Available"})
+        self.assertEqual(st["port_sessions"]["1"]["driver_initials"], "CK")
+        self.assertEqual(st["port_sessions"]["1"]["started_at"], "2026-11-30T19:00:00+00:00")
+        self.assertIn("error", root["1958701"])
+
+    def test_expired_cookies_exit_without_writing(self):
+        def boom(*a, **k):
+            raise poller.admin_sessions.AdminSessionExpired("HTTP 302")
+        with self.assertRaises(SystemExit) as cm:
+            self._run(boom)
+        self.assertEqual(cm.exception.code, 1)
+
+    def test_missing_cookie_config_exits(self):
+        env = {k: v for k, v in self.ENV.items() if k != "CHARGEPOINT_ADMIN_COOKIE"}
+        with patch.dict("os.environ", env, clear=True), self.assertRaises(SystemExit):
+            poller.main()

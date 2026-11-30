@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pi equivalent of run-local.sh: RTDB emulator + poll loop + local web server.
-# Unlike run-local.sh it does NOT die when there is no/expired token; it keeps the
-# UI up and polls as soon as a token appears (pushed via scp or the paste page).
+# Unlike run-local.sh it does NOT die when there are no/expired admin cookies; it keeps
+# the UI up and polls as soon as cookies appear (RPI/push-admin-cookie.sh or the :8081 page).
 cd "$(dirname "$0")" || exit 1
 APP="$PWD"
 STATE=/var/lib/chargepoint
@@ -15,13 +15,13 @@ unset FIREBASE_KEY
 export FIREBASE_CREDENTIALS_PATH="$APP/firebase-key.json"
 export FIREBASE_DATABASE_EMULATOR_HOST="127.0.0.1:$PORT_DB"
 export FIREBASE_DATABASE_URL="http://127.0.0.1:$PORT_DB/?ns=$PROJECT"
-export CHARGEPOINT_TOKEN_STATE_PATH="$STATE/session_token"
-# Optional admin-portal detail (start time / amps / driver initials). Seed cookies are
-# pushed to $STATE/admin_cookie; the poller keeps the rotated copy in admin_cookie_state.
+# All ChargePoint data comes from the admin portal. Seed cookies are pushed to
+# $STATE/admin_cookie; the poller keeps the rotated copy in admin_cookie_state.
+export CHARGEPOINT_ADMIN_COOKIE_FILE="$STATE/admin_cookie"
 export CHARGEPOINT_ADMIN_STATE_PATH="$STATE/admin_cookie_state"
+unset CHARGEPOINT_ADMIN_COOKIE  # the pushed file is the only seed on the Pi
 # Waitlist alias -> initials table, learned automatically (safe to edit by hand).
 export CHARGEPOINT_ALIAS_TABLE_PATH="$STATE/alias_initials.json"
-[ -s "$STATE/admin_cookie" ] && export CHARGEPOINT_ADMIN_COOKIE_FILE="$STATE/admin_cookie"
 
 log() { printf '%s [run] %s\n' "$(date +%H:%M:%S)" "$*"; }
 EMU="" WEB=""
@@ -56,20 +56,20 @@ log "web UI http://127.0.0.1:$PORT_WEB/"
 last=0
 while :; do
   now=$(date +%s)
-  tok="$CHARGEPOINT_TOKEN_STATE_PATH"
-  if [ -s "$tok" ]; then
-    tok_mtime=$(stat -c %Y "$tok")
-    # poll on schedule, or immediately when a new token was pushed since the last poll
-    if [ $((now - last)) -ge "$POLL_INTERVAL" ] || [ "$tok_mtime" -gt "$last" ] && [ $((now - last)) -ge 5 ]; then
+  seed="$CHARGEPOINT_ADMIN_COOKIE_FILE"
+  if [ -s "$seed" ]; then
+    seed_mtime=$(stat -c %Y "$seed")
+    # poll on schedule, or immediately when new cookies were pushed since the last poll
+    if [ $((now - last)) -ge "$POLL_INTERVAL" ] || [ "$seed_mtime" -gt "$last" ] && [ $((now - last)) -ge 5 ]; then
       if ./venv/bin/python poller.py; then
         echo "ok $(date -Is)" >"$STATE/status"
       else
-        echo "FAILED $(date -Is) (token expired? push a fresh one)" >"$STATE/status"
+        echo "FAILED $(date -Is) (admin cookies expired? push fresh ones)" >"$STATE/status"
       fi
       last=$(date +%s)
     fi
   else
-    echo "waiting for token $(date -Is)" >"$STATE/status"
+    echo "waiting for admin cookies $(date -Is)" >"$STATE/status"
   fi
   sleep 5
 done

@@ -1,13 +1,15 @@
 """
-Live charging-session details from the ChargePoint admin (Network Management) portal.
+Station status and live charging sessions from the ChargePoint admin (Network
+Management) portal. This is the poller's only ChargePoint data source.
 
-The public map API that poller.py uses only reports port *status*. An org admin
-login can additionally see, for every port with a car plugged in: start time,
-elapsed time, energy, power, voltage, current and the driver. The portal renders
-those into the server-side HTML of ``/index.php/station_info_view/<station_id>``
-(Sessions section), so this module scrapes that page.
+The portal renders everything into the server-side HTML of
+``/index.php/station_info_view/<station_id>``, so this module scrapes that page:
+  - Status / Actions tab: station name, number of ports, station status, the status
+    of every port (idle ones too) and whether the station is reachable.
+  - Sessions tab: for every port with a car plugged in, start time, elapsed time,
+    energy, power, voltage, current and the driver.
 
-Nothing here writes to ChargePoint (GET only) and nothing here touches poller.py.
+Nothing here writes to ChargePoint (reads only) and nothing here touches poller.py.
 
 Privacy: the page contains the driver's full name. ``parse_station_sessions``
 reduces it to initials and never returns the name, username or email.
@@ -59,7 +61,7 @@ class AdminSessionExpired(AdminPortalError):
 
 
 class AdminParseError(AdminPortalError):
-    """The page loaded but the Sessions section was not found or changed shape."""
+    """The page loaded but the status or Sessions section was not found or changed shape."""
 
 
 # --------------------------------------------------------------------------- parsing
@@ -162,6 +164,72 @@ def parse_station_sessions(page: str) -> Dict[str, Dict[str, Any]]:
             raise AdminParseError(f"Port {h.group(1)} block has no session fields")
         out[h.group(1)] = _session_from_pairs(pairs)
     return out
+
+
+_STATION_NAME = re.compile(r"<p>\s*<b>\s*Station\s*</b>(.*?)</p>", re.S | re.I)
+_NUM_PORTS = re.compile(r"Number of Ports\s*</dt>\s*<dd>\s*(\d+)\s*</dd>", re.I)
+# Status / Actions tab rows: <dt><label>Station Status </label></dt><dd> ... </dd>
+_STATUS_ROW = re.compile(r"<label>\s*([^<]*?)\s*</label>\s*</dt>\s*<dd>(.*?)</dd>", re.S)
+_P = re.compile(r"<p>(.*?)</p>", re.S)
+# Live server sends "<p>Port 1: <p>AVAILABLE</p></p>" (nested); a browser-saved copy
+# normalises it to "Port 1: </p><p>AVAILABLE</p>". Accept both.
+_PORT_STATUS = re.compile(r"Port\s*(\d+)\s*:\s*(?:</p>\s*)?<p>(.*?)</p>", re.S | re.I)
+
+
+def _status_values(dd: str) -> list:
+    """Non-empty <p> texts of a status row, minus the 'as of <time>' stamps."""
+    out = []
+    for p in _P.findall(dd):
+        t = _text(p)
+        if t and not t.lower().startswith("as of"):
+            out.append(t)
+    return out
+
+
+def parse_station_status(page: str) -> Dict[str, Any]:
+    """
+    Status / Actions tab of a station page:
+      {"name": ["SAMTEC", "SAMTEC 01"], "port_count": 2,
+       "station_status": "OCCUPIED", "network_status": "REACHABLE",
+       "ports": {"1": "OCCUPIED", "2": "AVAILABLE"}}
+    Status words are returned exactly as the portal prints them (upper case).
+    name / port_count / station_status / network_status are None when absent.
+    Raises AdminParseError when there is no Port Status row and no port count, so a
+    changed page is never mistaken for a station with no ports.
+    """
+    m = _STATION_NAME.search(page)
+    name = [p.strip() for p in _text(m.group(1)).split("/") if p.strip()] if m else []
+
+    m = _NUM_PORTS.search(page)
+    port_count = int(m.group(1)) if m else None
+
+    # The General tab also has a "Station Status" (Active/Inactive) but without <label>;
+    # start at the Status / Actions tab when it is marked, to be safe.
+    start = page.find('id="statusContainer"')
+    rows: Dict[str, str] = {}
+    for label, dd in _STATUS_ROW.findall(page[start if start >= 0 else 0:]):
+        rows.setdefault(_text(label), dd)
+
+    if "Port Status" not in rows and port_count is None:
+        raise AdminParseError("no Port Status row and no Number of Ports in station page")
+
+    ports = {
+        num: _text(val).upper()
+        for num, val in _PORT_STATUS.findall(rows.get("Port Status", ""))
+        if _text(val)
+    }
+
+    def first(label: str) -> Optional[str]:
+        vals = _status_values(rows.get(label, ""))
+        return vals[0].upper() if vals else None
+
+    return {
+        "name": name,
+        "port_count": port_count,
+        "station_status": first("Station Status"),
+        "network_status": first("Network Status"),
+        "ports": ports,
+    }
 
 
 def parse_waitlist(payload: Any) -> Dict[str, Any]:
@@ -405,23 +473,30 @@ def _collect_waitlist(
     waitlists[str(station_id)] = wl
 
 
-def fetch_sessions_for_stations(
+def read_station(station_id: int, auth: Dict[str, str]) -> Dict[str, Any]:
+    """{"status": parse_station_status(...), "sessions": parse_station_sessions(...)}."""
+    page = fetch_station_page(station_id, auth)
+    return {"status": parse_station_status(page), "sessions": parse_station_sessions(page)}
+
+
+def fetch_stations(
     station_ids: Iterable[int],
     seed_auth: Dict[str, str],
     state_path: Optional[Path] = None,
     waitlists: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> Dict[str, Dict[str, Dict[str, Any]]]:
+) -> Dict[str, Dict[str, Any]]:
     """
-    {station_id_str: {port: session}} for every station that could be read.
+    {station_id_str: {"status": {...}, "sessions": {port: session}}} for every station
+    that could be read (see read_station).
 
     Credentials: the rotated cookies saved by the previous run are tried first,
     then the seed cookies. Raises AdminSessionExpired if none is accepted.
-    A station that fails for another reason is logged and left out of the result
-    (so callers keep the data they already have for it).
+    A station that fails for another reason is logged and left out of the result,
+    never reported as idle.
 
     If ``waitlists`` is a dict, each station's waitlist (see parse_waitlist) is also
     fetched with the same credentials and stored in it as ``waitlists[station_id_str]``.
-    A waitlist that cannot be read is logged and left out; it never affects the sessions.
+    A waitlist that cannot be read is logged and left out; it never affects the rest.
     """
     state_path = state_path or default_state_path()
     ids = [int(i) for i in station_ids]
@@ -437,11 +512,11 @@ def fetch_sessions_for_stations(
             seen.add(auth["cookie"])
             candidates.append(dict(auth))
 
-    result: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    result: Dict[str, Dict[str, Any]] = {}
     last_expired: Optional[AdminSessionExpired] = None
     for auth in candidates:
         try:
-            first = parse_station_sessions(fetch_station_page(ids[0], auth))
+            first = read_station(ids[0], auth)
         except AdminSessionExpired as exc:
             logger.warning("Admin cookies rejected (%s).", exc)
             last_expired = exc
@@ -451,17 +526,17 @@ def fetch_sessions_for_stations(
             first = None
         if first is not None:
             result[str(ids[0])] = first
-            _collect_waitlist(ids[0], auth, waitlists, first)
+            _collect_waitlist(ids[0], auth, waitlists, first["sessions"])
         for sid in ids[1:]:
             try:
-                sessions = parse_station_sessions(fetch_station_page(sid, auth))
-                result[str(sid)] = sessions
+                station = read_station(sid, auth)
             except AdminSessionExpired:
                 raise
             except AdminPortalError as exc:
                 logger.warning("Admin station %s unreadable: %s", sid, exc)
                 continue
-            _collect_waitlist(sid, auth, waitlists, sessions)
+            result[str(sid)] = station
+            _collect_waitlist(sid, auth, waitlists, station["sessions"])
         _save_state(state_path, auth["cookie"])
         return result
 
@@ -475,17 +550,19 @@ def _main(argv: list) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     seed = load_seed_auth_from_env() or load_cookie_header(DEFAULT_COOKIE_FILE)
     try:
-        result = fetch_sessions_for_stations([int(x) for x in argv], seed)
+        result = fetch_stations([int(x) for x in argv], seed)
     except AdminPortalError as exc:
         print(f"ERROR {type(exc).__name__}: {exc}")
         return 1
     for sid in argv:
-        sessions = result.get(str(int(sid)))
-        if sessions is None:
+        station = result.get(str(int(sid)))
+        if station is None:
             print(f"station {sid}: unreadable (see warnings)")
-        elif not sessions:
+            continue
+        print(f"station {sid}: {station['status']}")
+        if not station["sessions"]:
             print(f"station {sid}: no active sessions")
-        for port, sess in sorted((sessions or {}).items()):
+        for port, sess in sorted(station["sessions"].items()):
             print(f"station {sid} port {port}: {sess}")
     return 0
 

@@ -611,8 +611,6 @@
         let lastRowsSorted = [];
         let lastPollerIso = null;
         let lastWaitlistSuffix = "";
-        /** " · portal offline: public status only" when the admin portal is configured but unreadable. */
-        let lastAdminSuffix = "";
         /** Green: data this fresh. Orange: between fresh and offline. Red: older than offline. */
         const FRESH_MS = 5 * 60 * 1000;
         const OFFLINE_MS = 10 * 60 * 1000;
@@ -658,13 +656,13 @@
             const detail = `last polled ${relative} (${clockStr})`;
             if (age <= FRESH_MS) {
                 liveDot.className = "w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0";
-                liveLabel.textContent = `Online · ${detail}${lastWaitlistSuffix}${lastAdminSuffix}`;
+                liveLabel.textContent = `Online · ${detail}${lastWaitlistSuffix}`;
             } else if (age <= OFFLINE_MS) {
                 liveDot.className = "w-2.5 h-2.5 rounded-full bg-samtec-orange shrink-0";
-                liveLabel.textContent = `Delayed · ${detail}${lastWaitlistSuffix}${lastAdminSuffix}`;
+                liveLabel.textContent = `Delayed · ${detail}${lastWaitlistSuffix}`;
             } else {
                 liveDot.className = "w-2.5 h-2.5 rounded-full bg-stone-500 shrink-0";
-                liveLabel.textContent = `Stale · ${detail}${lastWaitlistSuffix}${lastAdminSuffix}`;
+                liveLabel.textContent = `Stale · ${detail}${lastWaitlistSuffix}`;
             }
         }
 
@@ -727,7 +725,6 @@
             if (!data) {
                 lastPollerIso = null;
                 lastWaitlistSuffix = "";
-                lastAdminSuffix = "";
                 lastRowsSorted = [];
                 if (statusSummaryEl) statusSummaryEl.textContent = "—";
                 refreshLiveIndicator();
@@ -737,8 +734,6 @@
             }
             lastPollerIso = data.last_updated ?? null;
             lastWaitlistSuffix = waitlistSuffix(data);
-            lastAdminSuffix =
-                data.admin_status === "fallback" ? " · admin portal offline: public status only" : "";
             const now = Date.now();
             const annotatedStable = annotateRows(data, now);
             const slots = stallSlotsFromRows(annotatedStable);

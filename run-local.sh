@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Run the whole stack locally, then tear it down cleanly on Ctrl-C / SIGTERM:
 #   1. Firebase RTDB emulator   (data persists in ./emulator-data, exported on exit)
-#   2. ChargePoint login + first poll (proves the session token works; saves it)
+#   2. First poll of the ChargePoint admin portal (proves the admin cookies work; saves them)
 #   3. Web server serving index.html patched to read from the emulator
-#   4. Poll loop every POLL_INTERVAL seconds (keeps the rotating token alive)
+#   4. Poll loop every POLL_INTERVAL seconds (keeps the rotating cookies alive)
 #
 # Env overrides: WEB_PORT (8080), POLL_INTERVAL (300), EMULATOR_PORT (9000 — must match firebase.json)
 cd "$(dirname "$0")" || exit 1
@@ -82,17 +82,17 @@ done
 port_busy "$EMULATOR_PORT" || die "emulator not listening after 60s; see $LOGDIR/emulator.log"
 log "emulator up"
 
-# --- 2. ChargePoint login + first poll --------------------------------------
-log "logging in to ChargePoint and polling once (log: $LOGDIR/poller.log)"
-if ! ./venv/bin/python poller.py 2>&1 | tee -a "$LOGDIR/poller.log" | grep -E 'Logged in|Writing|Done|ERROR|rejected|blocked'; then
+# --- 2. first admin-portal poll ---------------------------------------------
+log "polling the ChargePoint admin portal once (log: $LOGDIR/poller.log)"
+if ! ./venv/bin/python poller.py 2>&1 | tee -a "$LOGDIR/poller.log" | grep -E 'Admin portal|Writing|Done|ERROR|rejected'; then
   :
 fi
-TOKEN_FILE="${CHARGEPOINT_TOKEN_STATE_PATH:-$HOME/.chargepoint_session_token}"
-# pipefail not set, so judge success by the saved token being fresh (written this run).
-if [ -z "$(find "$TOKEN_FILE" -mmin -2 2>/dev/null)" ]; then
-  die "login/poll failed (no fresh session token at $TOKEN_FILE); see $LOGDIR/poller.log"
+STATE_FILE="${CHARGEPOINT_ADMIN_STATE_PATH:-$HOME/.chargepoint_admin_cookie_state}"
+# pipefail not set, so judge success by the rotated cookies being fresh (written this run).
+if [ -z "$(find "$STATE_FILE" -mmin -2 2>/dev/null)" ]; then
+  die "poll failed (no fresh admin cookies at $STATE_FILE); see $LOGDIR/poller.log"
 fi
-log "login OK, session token refreshed at $TOKEN_FILE"
+log "admin portal OK, cookies refreshed at $STATE_FILE"
 
 # --- 3. web server (patched copy; index.html itself is untouched) ------------
 sed -E "s#databaseURL: \"[^\"]*\"#databaseURL: \"http://127.0.0.1:$EMULATOR_PORT/?ns=$PROJECT\"#" \

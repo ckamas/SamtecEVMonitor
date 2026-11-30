@@ -45,6 +45,33 @@ def _page(body):
     )
 
 
+# Status / Actions markup copied from a real station_info_view page (values replaced).
+def _status(ports=("OCCUPIED", "AVAILABLE"), station="OCCUPIED", network="REACHABLE",
+            count=2, name="SAMTEC / SAMTEC 01"):
+    port_rows = "".join(
+        f"<p>as of 2026-11-30 13:01:52 (PST)</p> <p> Port {i}: </p><p>{st}</p> <p></p> "
+        for i, st in enumerate(ports, 1)
+    )
+    return (
+        f'<span class="provision_now_text"> <p><b>Station</b> {name} </p> </span>'
+        '<dl class="show-grid-table"> <dt class="noTextTransform">Number of Ports</dt>'
+        f" <dd> {count} </dd> <dt>Port 1</dt> <dd>240V / 30A</dd> </dl>"
+        "<dl><dt>Station Status</dt> <dd>Active</dd></dl>"  # General tab: no <label>, ignored
+        '<div id="statusContainer" class="stationInfoClosed propSheetTabSection">'
+        '<dl class="show-grid-table"> <dt> <label>Station Status </label> </dt> <dd>'
+        '<div class="statusValue statusInAlarm"></div> <div id="statusValueDescription">'
+        f"<p>{station}</p> <p>as of 2026-11-30 13:01:52 (PST)</p> </div> </dd>"
+        ' <dt> <label>Port Status </label> </dt> <dd> <div id="statusValueDescription">'
+        f"{port_rows}</div> </dd>"
+        ' <dt> <label>Load Shed Port 1 </label> </dt> <dd> <div id="statusValueDescription"> No </div> </dd>'
+        ' <dt> <label>Network Status </label> </dt> <dd> <div id="statusValueDescription">'
+        f"<!-- default value comment --> <p> {network} </p> </div> </dd> </dl></div>"
+    )
+
+
+STATUS = _status()
+
+
 class ParseTests(unittest.TestCase):
     def test_single_active_port(self):
         got = a.parse_station_sessions(_page(_port(2)))
@@ -108,6 +135,64 @@ class ParseTests(unittest.TestCase):
         self.assertIsNone(s["energy_kwh"])
         self.assertIsNone(s["power_kw"])
         self.assertIsNone(s["current_a"])
+
+
+class StatusParseTests(unittest.TestCase):
+    def test_real_markup(self):
+        got = a.parse_station_status(STATUS)
+        self.assertEqual(got, {
+            "name": ["SAMTEC", "SAMTEC 01"],
+            "port_count": 2,
+            "station_status": "OCCUPIED",
+            "network_status": "REACHABLE",
+            "ports": {"1": "OCCUPIED", "2": "AVAILABLE"},
+        })
+
+    def test_live_server_markup(self):
+        # As the server actually sends it (captured 2026-11-30): nested <p>, no </p> after "Port N:".
+        page = """<div id="statusContainer"><dl>
+            <dt>
+                <label>Port Status </label>
+            </dt>
+            <dd>
+                <div id="statusValueDescription">
+                    <p>as of  2026-11-30 13:23:51 (PST)</p>
+                    <p>
+                        Port 1: <p>AVAILABLE</p>                </p>
+                    <p>as of  2026-11-30 13:23:51 (PST)</p>
+                    <p>
+                        Port 2: <p>OCCUPIED</p>                </p>
+                </div>
+            </dd></dl></div>"""
+        self.assertEqual(a.parse_station_status(page)["ports"], {"1": "AVAILABLE", "2": "OCCUPIED"})
+
+    def test_general_tab_station_status_is_not_used(self):
+        # Without the Status / Actions row, the General tab's "Active" must not leak in.
+        page = '<dt class="noTextTransform">Number of Ports</dt> <dd> 2 </dd>' \
+               "<dl><dt>Station Status</dt> <dd>Active</dd></dl>"
+        got = a.parse_station_status(page)
+        self.assertIsNone(got["station_status"])
+        self.assertEqual((got["port_count"], got["ports"]), (2, {}))
+
+    def test_other_status_words_are_kept_upper_case(self):
+        got = a.parse_station_status(_status(ports=("faulted", "Available"), network="Unreachable"))
+        self.assertEqual(got["ports"], {"1": "FAULTED", "2": "AVAILABLE"})
+        self.assertEqual(got["network_status"], "UNREACHABLE")
+
+    def test_changed_page_raises(self):
+        for page in ("<html>login</html>", '<div id="statusContainer"><p>new layout</p></div>'):
+            with self.assertRaises(a.AdminParseError):
+                a.parse_station_status(page)
+
+    def test_read_station_returns_status_and_sessions(self):
+        class R:
+            status_code = 200
+            cookies = []
+            text = STATUS + _page(_port(1))
+        with patch("requests.get", return_value=R()):
+            got = a.read_station(5, {"cookie": "a=1", "user_agent": "UA"})
+        self.assertEqual(got["status"]["ports"]["1"], "OCCUPIED")
+        self.assertEqual(list(got["sessions"]), ["1"])
 
 
 class HelperTests(unittest.TestCase):
@@ -199,14 +284,16 @@ class FetchTests(unittest.TestCase):
             self.assertIn("/index.php/station_info_view/7", g.call_args[0][0])
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+def _sessions(out):
+    """fetch_stations() result reduced to {station: sessions}."""
+    return {sid: st["sessions"] for sid, st in out.items()}
 
 
 class RotationTests(unittest.TestCase):
     """Cookie rotation, persisted state, and seed fallback."""
 
-    PAGE = '<div id="sessionsContainer"> No active sessions. <script></script>'
+    PAGE = STATUS + '<div id="sessionsContainer"> No active sessions. <script></script>'
 
     @staticmethod
     def _resp(status, text="", cookies=None):
@@ -235,8 +322,8 @@ class RotationTests(unittest.TestCase):
             return self._resp(200, self.PAGE, {"auth-session": "rot1", "new": "x"})
 
         with patch("requests.get", side_effect=fake_get):
-            out = a.fetch_sessions_for_stations([1, 2], self.seed, self.state)
-        self.assertEqual(out, {"1": {}, "2": {}})
+            out = a.fetch_stations([1, 2], self.seed, self.state)
+        self.assertEqual(_sessions(out), {"1": {}, "2": {}})
         # 2nd station already uses the rotated cookie from the 1st response
         self.assertEqual(seen[0], "auth-session=seed; keep=1")
         self.assertIn("auth-session=rot1", seen[1])
@@ -257,8 +344,8 @@ class RotationTests(unittest.TestCase):
             return self._resp(200, self.PAGE, {"auth-session": "fresh"})
 
         with patch("requests.get", side_effect=fake_get):
-            out = a.fetch_sessions_for_stations([1], self.seed, self.state)
-        self.assertEqual(out, {"1": {}})
+            out = a.fetch_stations([1], self.seed, self.state)
+        self.assertEqual(_sessions(out), {"1": {}})
         self.assertEqual(calls[0], ("auth-session=old", "UA/seed"))  # seed's UA reused
         self.assertEqual(calls[1][0], self.seed["cookie"])
         self.assertIn("auth-session=fresh", self.state.read_text())
@@ -267,7 +354,7 @@ class RotationTests(unittest.TestCase):
         self.state.write_text("auth-session=old")
         with patch("requests.get", return_value=self._resp(403)):
             with self.assertRaises(a.AdminSessionExpired):
-                a.fetch_sessions_for_stations([1], self.seed, self.state)
+                a.fetch_stations([1], self.seed, self.state)
         self.assertEqual(self.state.read_text(), "auth-session=old")
 
     def test_one_bad_station_does_not_lose_the_others(self):
@@ -277,12 +364,12 @@ class RotationTests(unittest.TestCase):
             return self._resp(200, self.PAGE)
 
         with patch("requests.get", side_effect=fake_get):
-            out = a.fetch_sessions_for_stations([1, 2, 3], self.seed, self.state)
+            out = a.fetch_stations([1, 2, 3], self.seed, self.state)
         self.assertEqual(sorted(out), ["1", "3"])  # 2 left out, not reported idle
 
     def test_no_stations_makes_no_requests(self):
         with patch("requests.get") as g:
-            self.assertEqual(a.fetch_sessions_for_stations([], self.seed, self.state), {})
+            self.assertEqual(a.fetch_stations([], self.seed, self.state), {})
         g.assert_not_called()
 
     def test_env_seed_precedence_and_disabled_default(self):
@@ -301,7 +388,7 @@ class WaitlistTests(unittest.TestCase):
     """Waitlist parsing/fetching: initials only, and failures never look like 'empty'."""
 
     AUTH = {"cookie": "a=1", "user_agent": "UA"}
-    PAGE = '<div id="sessionsContainer"> No active sessions. <script></script>'
+    PAGE = STATUS + '<div id="sessionsContainer"> No active sessions. <script></script>'
 
     @staticmethod
     def _reply(users):
@@ -384,9 +471,9 @@ class WaitlistTests(unittest.TestCase):
     def test_collected_only_when_requested_and_failure_keeps_sessions(self):
         with patch("requests.get", return_value=self._page()), \
              patch("requests.post") as post:
-            out = a.fetch_sessions_for_stations([1], dict(self.AUTH), Path(tempfile.mkdtemp()) / "s")
+            out = a.fetch_stations([1], dict(self.AUTH), Path(tempfile.mkdtemp()) / "s")
         post.assert_not_called()
-        self.assertEqual(out, {"1": {}})
+        self.assertEqual(_sessions(out), {"1": {}})
 
         wl = {}
         replies = {"1": self._post_resp(200, self._reply([{"subscriberEvatarName": "aliasone", "position": 0}])),
@@ -397,9 +484,9 @@ class WaitlistTests(unittest.TestCase):
 
         with patch("requests.get", return_value=self._page()), \
              patch("requests.post", side_effect=fake_post):
-            out = a.fetch_sessions_for_stations(
+            out = a.fetch_stations(
                 [1, 2], dict(self.AUTH), Path(tempfile.mkdtemp()) / "s", waitlists=wl)
-        self.assertEqual(out, {"1": {}, "2": {}})  # sessions unaffected by waitlist failure
+        self.assertEqual(_sessions(out), {"1": {}, "2": {}})  # sessions unaffected by waitlist failure
         self.assertEqual(sorted(wl), ["1"])  # 2's waitlist left out, not reported as empty
         self.assertEqual(wl["1"]["drivers"][0]["name"], "aliasone")
 
@@ -415,3 +502,7 @@ class WaitlistTests(unittest.TestCase):
             a._collect_waitlist(5, dict(self.AUTH), wl, sessions)
         self.assertEqual(wl["5"]["_learned"], {"louislec": "LL"})  # blank initials not learned
         self.assertNotIn("_charging", wl["5"])
+
+
+if __name__ == "__main__":
+    unittest.main()
