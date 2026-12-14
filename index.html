@@ -656,13 +656,13 @@
             const detail = `last polled ${relative} (${clockStr})`;
             if (age <= FRESH_MS) {
                 liveDot.className = "w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0";
-                liveLabel.textContent = `Online · ${detail}${lastWaitlistSuffix}`;
+                liveLabel.innerHTML = `Online · ${detail}${lastWaitlistSuffix}`;
             } else if (age <= OFFLINE_MS) {
                 liveDot.className = "w-2.5 h-2.5 rounded-full bg-samtec-orange shrink-0";
-                liveLabel.textContent = `Delayed · ${detail}${lastWaitlistSuffix}`;
+                liveLabel.innerHTML = `Delayed · ${detail}${lastWaitlistSuffix}`;
             } else {
                 liveDot.className = "w-2.5 h-2.5 rounded-full bg-stone-500 shrink-0";
-                liveLabel.textContent = `Stale · ${detail}${lastWaitlistSuffix}`;
+                liveLabel.innerHTML = `Stale · ${detail}${lastWaitlistSuffix}`;
             }
         }
 
@@ -703,6 +703,19 @@
          * configured/unreadable) so unknown is never shown as 0.
          */
         // Portal queue state for a driver who passed on their turn ("PASS"); also any "snooze" wording.
+        function escapeHtml(t) {
+            return t.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+        }
+
+        // Line icon: driver (top view) asleep at the wheel. Sized in em so it follows the text.
+        const SNOOZE_ICON =
+            '<svg role="img" aria-label="snoozed" viewBox="0 0 48 40" width="2.2em" height="1.85em" fill="none" ' +
+            'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ' +
+            'style="display:inline-block;vertical-align:-0.55em;margin-left:0.25em"><title>Snoozed</title>' +
+            '<circle cx="18" cy="12" r="6"/><path d="M6 36c0-9 4-15 12-15s12 6 12 15"/>' +
+            '<circle cx="18" cy="30" r="7"/><circle cx="18" cy="30" r="2"/>' +
+            '<path d="M32 4h5l-5 5h5M39 12h4l-4 4h4"/></svg>';
+
         function isSnoozed(state) {
             return /^pass(ed)?$|snooz/i.test(String(state || "").trim());
         }
@@ -718,11 +731,11 @@
                 known = true;
                 count += Number(wl.count);
                 for (const d of Object.values(recordMap(wl.drivers))) {
-                    if (d && d.label) who.push(String(d.label) + (isSnoozed(d.state) ? " (Zzz)" : ""));
+                    if (d && d.label) who.push(escapeHtml(String(d.label)) + (isSnoozed(d.state) ? SNOOZE_ICON : ""));
                 }
             }
             if (!known) return "";
-            return ` · Waitlist: ${count}${who.length ? ` (${who.join(", ")})` : ""}`;
+            return ` · Waitlist: ${count}${who.length ? ` (${who.join(", ")})` : ""}`; // HTML: labels are escaped
         }
 
         function renderFromCache() {
