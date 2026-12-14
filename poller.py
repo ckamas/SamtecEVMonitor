@@ -448,6 +448,55 @@ def enrich_policy_complete_since(
 KNOWN_PORT_LABELS = ("Available", "Charging", "Complete", "Unavailable")
 
 
+ORPHAN_POLLS_TO_CLEAR = 3  # consecutive polls of OCCUPIED-with-no-session before "Available"
+
+
+def clear_stale_occupied_ports(
+    prev_root: Dict[str, Any],
+    stations: Dict[str, Any],
+    sessions: Dict[str, Dict[str, Any]],
+    threshold: int = ORPHAN_POLLS_TO_CLEAR,
+) -> int:
+    """
+    A port the portal calls OCCUPIED but whose Sessions tab has no session is usually a
+    stale status after an unplug. Once that has held for ``threshold`` consecutive polls
+    the port is shown "Available". The running count is stored in the station entry's
+    ``orphan_polls`` ({port: n}) so it survives between runs. Returns ports cleared.
+    Only stations whose sessions were actually read are considered.
+    """
+    prev_stations = _rtdb_map(prev_root)
+    cleared = 0
+    for sid, sess in (sessions or {}).items():
+        entry = stations.get(str(sid))
+        if not isinstance(entry, dict) or entry.get("error") or entry.get("source") != "admin":
+            continue
+        ports = entry.get("ports")
+        if not isinstance(ports, dict):
+            continue
+        prev_entry = prev_stations.get(str(sid))
+        prev_counts = _rtdb_map(prev_entry.get("orphan_polls")) if isinstance(prev_entry, dict) else {}
+        counts: Dict[str, int] = {}
+        for pk, label in ports.items():
+            pk_s = str(pk)
+            if label != "Charging" or pk_s in (sess or {}):
+                continue
+            try:
+                n = int(prev_counts.get(pk_s) or 0) + 1
+            except (TypeError, ValueError):
+                n = 1
+            if n >= threshold:
+                logger.info(
+                    "Station %s port %s: OCCUPIED with no session for %d polls; showing Available.",
+                    sid, pk_s, n,
+                )
+                ports[pk_s] = "Available"
+                cleared += 1
+            counts[pk_s] = n  # keep counting so it stays Available while the portal stays stale
+        if counts:
+            entry["orphan_polls"] = counts
+    return cleared
+
+
 def build_station_entry(sid: str, station: Dict[str, Any], now_iso: str) -> Dict[str, Any]:
     """
     /stations/<sid> entry from admin_sessions.read_station() output.
@@ -572,6 +621,7 @@ def main() -> None:
     sessions = {sid: st.get("sessions") or {} for sid, st in portal.items()}
     # Live sessions correct port labels before session clocks/timers are derived from them.
     reconcile_ports_with_admin(payload, sessions)
+    clear_stale_occupied_ports(prev_root, payload, sessions)
     enrich_stations_with_port_sessions(prev_root, payload)
     enrich_stations_with_admin_sessions(payload, sessions)
     aliases = load_alias_table()

@@ -239,6 +239,42 @@ class AliasTableTests(unittest.TestCase):
         self.assertEqual(poller.load_alias_table(path), {})
 
 
+class StaleOccupiedTests(unittest.TestCase):
+    @staticmethod
+    def _st(ports=None):
+        return {"9": {"source": "admin", "ports": ports or {"1": "Charging", "2": "Charging"}}}
+
+    def _poll(self, prev, sessions):
+        st = self._st()
+        n = poller.clear_stale_occupied_ports(prev, st, {"9": sessions})
+        return st["9"], n
+
+    def test_clears_on_third_consecutive_poll(self):
+        prev = {}
+        for expect_label in ("Charging", "Charging", "Available"):
+            entry, _ = self._poll(prev, {"2": {}})
+            self.assertEqual(entry["ports"]["1"], expect_label)
+            self.assertEqual(entry["ports"]["2"], "Charging")
+            prev = {"9": entry}
+        self.assertEqual(entry["orphan_polls"], {"1": 3})
+
+    def test_session_resets_count(self):
+        entry, _ = self._poll({"9": {"orphan_polls": {"1": 2}}}, {"1": {}, "2": {}})
+        self.assertEqual(entry["ports"]["1"], "Charging")
+        self.assertNotIn("orphan_polls", entry)
+
+    def test_unread_station_untouched(self):
+        st = self._st()
+        self.assertEqual(poller.clear_stale_occupied_ports({}, st, {}), 0)
+        self.assertEqual(st["9"]["ports"]["1"], "Charging")
+
+    def test_complete_and_unavailable_not_counted(self):
+        st = self._st({"1": "Complete", "2": "Unavailable"})
+        poller.clear_stale_occupied_ports({"9": {"orphan_polls": {"1": 5}}}, st, {"9": {}})
+        self.assertEqual(st["9"]["ports"], {"1": "Complete", "2": "Unavailable"})
+        self.assertNotIn("orphan_polls", st["9"])
+
+
 class AdminReconcileTests(unittest.TestCase):
     def _st(self, label, source="admin"):
         return {"1": {"source": source, "ports": {"1": label, "2": "Available"}}}

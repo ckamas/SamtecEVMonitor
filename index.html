@@ -702,6 +702,11 @@
          * appended to the "Online · last polled" line. Empty when no station reported a waitlist (admin portal not
          * configured/unreadable) so unknown is never shown as 0.
          */
+        // Portal queue state for a driver who passed on their turn ("PASS"); also any "snooze" wording.
+        function isSnoozed(state) {
+            return /^pass(ed)?$|snooz/i.test(String(state || "").trim());
+        }
+
         function waitlistSuffix(data) {
             let known = false;
             let count = 0;
@@ -713,7 +718,7 @@
                 known = true;
                 count += Number(wl.count);
                 for (const d of Object.values(recordMap(wl.drivers))) {
-                    if (d && d.label) who.push(String(d.label));
+                    if (d && d.label) who.push(String(d.label) + (isSnoozed(d.state) ? " (Zzz)" : ""));
                 }
             }
             if (!known) return "";
